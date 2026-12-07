@@ -72,6 +72,7 @@ class Settings:
     cooldown_seconds: int = 600
     max_actions_per_hour: int = 6
     approval_timeout_seconds: float = 300.0
+    alert_dedup_seconds: int = 14400
     request_limit: int = 50
     ip_to_node: dict[str, str] = field(init=False)
     allowed_nodes: frozenset[str] = field(init=False)
@@ -116,5 +117,6 @@ class Settings:
             cooldown_seconds=int(os.getenv("COOLDOWN_SECONDS", "600")),
             max_actions_per_hour=int(os.getenv("MAX_ACTIONS_PER_HOUR", "6")),
             approval_timeout_seconds=float(os.getenv("APPROVAL_TIMEOUT_SECONDS", "300")),
+            alert_dedup_seconds=int(os.getenv("ALERT_DEDUP_SECONDS", "14400")),
             request_limit=int(os.getenv("AGENT_REQUEST_LIMIT", "50")),
         )

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -41,6 +42,36 @@ class WardenService:
         self.operator = build_operator_agent(
             settings, self.ssh, self.obs, self.web, self.telegram, self.metrics
         )
+        self._last_alert_ts: dict[tuple[str, str, str, str, str], float] = {}
+        self._webhook_tasks: set[asyncio.Task[Any]] = set()
+
+    def _alert_fingerprint(self, alert: dict[str, Any]) -> tuple[str, str, str, str, str]:
+        labels = alert.get("labels", {}) or {}
+        return (
+            str(labels.get("alertname", "UnknownAlert")),
+            resolve_node(labels, self.settings),
+            str(labels.get("instance", "")),
+            resolve_vmid(labels),
+            resolve_unit(labels),
+        )
+
+    def should_skip_duplicate(self, alert: dict[str, Any]) -> bool:
+        fp = self._alert_fingerprint(alert)
+        now = time.monotonic()
+        last = self._last_alert_ts.get(fp)
+        if last is not None and (now - last) < self.settings.alert_dedup_seconds:
+            return True
+        self._last_alert_ts[fp] = now
+        return False
+
+    def enqueue_firing_alert(self, alert: dict[str, Any]) -> bool:
+        if self.should_skip_duplicate(alert):
+            log_json("alert_deduplicated", fingerprint=self._alert_fingerprint(alert))
+            return False
+        task = asyncio.create_task(self.handle_firing_alert(alert))
+        self._webhook_tasks.add(task)
+        task.add_done_callback(self._webhook_tasks.discard)
+        return True
 
     async def run_operator(self, prompt: str, deps: OperatorDeps) -> tuple[str, str]:
         res = await self.operator.run(
@@ -162,11 +193,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         service.metrics.inc("webhooks_received_total")
         payload = await request.json()
         alerts = payload.get("alerts", []) if isinstance(payload, dict) else []
-        results = []
+        accepted = 0
+        deduplicated = 0
         for alert in alerts:
             if isinstance(alert, dict) and alert.get("status", "firing") == "firing":
-                results.append(await service.handle_firing_alert(alert))
-        return {"processed": len(results), "results": results}
+                if service.enqueue_firing_alert(alert):
+                    accepted += 1
+                else:
+                    deduplicated += 1
+        return {"accepted": accepted, "deduplicated": deduplicated}
 
     return fastapi_app
 
