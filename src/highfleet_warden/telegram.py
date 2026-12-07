@@ -121,6 +121,50 @@ class TelegramClient:
         except Exception:
             pass
 
+    async def report_tool(self, deps: OperatorDeps, summary: str) -> None:
+        """Show live tool calls in a single editable Telegram status message."""
+        if not self._settings.telegram_bot_token or not deps.chat_id:
+            return
+        deps.tool_steps.append(summary[:140])
+        recent = deps.tool_steps[-12:]
+        lines = [f"• <code>{html.escape(step)}</code>" for step in recent]
+        text_html = "<b>Working...</b>\n" + "\n".join(lines)
+        if deps.progress_msg_id is None:
+            try:
+                async with httpx.AsyncClient(timeout=10.0) as client:
+                    resp = await client.post(
+                        f"{self._base_url}/sendMessage",
+                        json={
+                            "chat_id": deps.chat_id,
+                            "text": text_html[:3900],
+                            "parse_mode": "HTML",
+                            "disable_web_page_preview": True,
+                        },
+                    )
+                    resp.raise_for_status()
+                    msg_id = resp.json().get("result", {}).get("message_id")
+                    if msg_id is not None:
+                        deps.progress_msg_id = int(msg_id)
+                    self._metrics.inc("telegram_sent_total")
+            except Exception:
+                pass
+        else:
+            await self.edit_message(deps.chat_id, deps.progress_msg_id, text_html)
+        await self.send_typing(deps.chat_id)
+
+    async def finalize_progress(self, deps: OperatorDeps) -> None:
+        if deps.progress_msg_id is None or not deps.tool_steps:
+            return
+        recent = deps.tool_steps[-12:]
+        lines = [f"• <code>{html.escape(step)}</code>" for step in recent]
+        count = len(deps.tool_steps)
+        label = "1 tool call" if count == 1 else f"{count} tool calls"
+        await self.edit_message(
+            deps.chat_id,
+            deps.progress_msg_id,
+            f"<b>Tools run ({label})</b>\n" + "\n".join(lines),
+        )
+
     async def answer_callback(self, callback_query_id: str, text: str) -> None:
         if not self._settings.telegram_bot_token or not callback_query_id:
             return
@@ -290,16 +334,17 @@ class TelegramClient:
             )
 
         prompt = f"{history_text}User request: {text}"
+        deps = OperatorDeps(chat_id=chat_id, user_id=user_id)
         try:
-            headline, reply_html = await run_operator(
-                prompt, OperatorDeps(chat_id=chat_id, user_id=user_id)
-            )
+            headline, reply_html = await run_operator(prompt, deps)
+            await self.finalize_progress(deps)
             history.append({"role": "user", "content": text[:500]})
             history.append({"role": "assistant", "content": headline[:500]})
             del history[:-10]
             await self.send_message(reply_html, chat_id=chat_id)
             log_json("telegram_command_handled", user_id=user_id, text=text[:200], headline=headline)
         except Exception as exc:
+            await self.finalize_progress(deps)
             log_json("telegram_command_error", user_id=user_id, error=str(exc))
             await self.send_message(
                 f"<b>Error</b>\n{html.escape(str(exc)[:300])}", chat_id=chat_id

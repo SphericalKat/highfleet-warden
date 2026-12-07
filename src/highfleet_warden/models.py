@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from pydantic import BaseModel, Field
 
@@ -66,6 +66,8 @@ class InvestigationDeps:
 class OperatorDeps:
     chat_id: str
     user_id: str
+    progress_msg_id: int | None = None
+    tool_steps: list[str] = field(default_factory=list)
 
 
 @dataclass

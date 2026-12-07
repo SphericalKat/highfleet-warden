@@ -5,6 +5,8 @@ from __future__ import annotations
 import difflib
 import re
 import shlex
+from collections.abc import Awaitable, Callable
+from typing import Any
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.models.openai import OpenAIChatModel
@@ -331,30 +333,50 @@ def build_operator_agent(
                 parts.append(f"stderr:\n{stderr[:1500]}")
             return "\n".join(parts)
 
+        def _tracked(
+            name: str, fn: Callable[..., Awaitable[str]]
+        ) -> Callable[..., Awaitable[str]]:
+            async def _wrapper(*args: Any, **kwargs: Any) -> str:
+                arg_parts = [str(a)[:60] for a in args if str(a)]
+                kw_parts = [f"{k}={str(v)[:50]}" for k, v in kwargs.items() if str(v)]
+                args_str = ", ".join((arg_parts + kw_parts)[:3])
+                await telegram.report_tool(ctx.deps, f"{name}({args_str})")
+                return await fn(*args, **kwargs)
+
+            return _wrapper
+
         return await run_monty_script(
             code,
             external_lookup={
-                "inspect_proxmox_node": obs.inspect_node,
-                "list_guests": obs.list_guests,
-                "query_victorialogs": obs.query_logs,
-                "query_victoriametrics": obs.query_metrics,
-                "read_file": _read_file,
-                "list_dir": _list_dir,
-                "find_files": _find_files,
-                "grep_search": _grep_search,
-                "write_file": _write_file,
-                "edit_file": _edit_file,
-                "search_web": web.search_web,
-                "fetch_url": web.fetch_url,
-                "restart_systemd_unit": _restart_systemd_unit,
-                "restart_lxc_service": _restart_lxc_service,
-                "restart_lxc_docker_container": _restart_lxc_docker_container,
-                "start_guest": lambda node, vmid: _guest_power(node, str(vmid), "start"),
-                "stop_guest": lambda node, vmid: _guest_power(node, str(vmid), "stop"),
-                "restart_guest": lambda node, vmid: _guest_power(node, str(vmid), "reboot"),
-                "reload_caddy": _reload_caddy,
-                "clear_journal_vacuum": _vacuum_journal,
-                "run_bash": _run_bash,
+                "inspect_proxmox_node": _tracked("inspect_proxmox_node", obs.inspect_node),
+                "list_guests": _tracked("list_guests", obs.list_guests),
+                "query_victorialogs": _tracked("query_victorialogs", obs.query_logs),
+                "query_victoriametrics": _tracked("query_victoriametrics", obs.query_metrics),
+                "read_file": _tracked("read_file", _read_file),
+                "list_dir": _tracked("list_dir", _list_dir),
+                "find_files": _tracked("find_files", _find_files),
+                "grep_search": _tracked("grep_search", _grep_search),
+                "write_file": _tracked("write_file", _write_file),
+                "edit_file": _tracked("edit_file", _edit_file),
+                "search_web": _tracked("search_web", web.search_web),
+                "fetch_url": _tracked("fetch_url", web.fetch_url),
+                "restart_systemd_unit": _tracked("restart_systemd_unit", _restart_systemd_unit),
+                "restart_lxc_service": _tracked("restart_lxc_service", _restart_lxc_service),
+                "restart_lxc_docker_container": _tracked(
+                    "restart_lxc_docker_container", _restart_lxc_docker_container
+                ),
+                "start_guest": _tracked(
+                    "start_guest", lambda node, vmid: _guest_power(node, str(vmid), "start")
+                ),
+                "stop_guest": _tracked(
+                    "stop_guest", lambda node, vmid: _guest_power(node, str(vmid), "stop")
+                ),
+                "restart_guest": _tracked(
+                    "restart_guest", lambda node, vmid: _guest_power(node, str(vmid), "reboot")
+                ),
+                "reload_caddy": _tracked("reload_caddy", _reload_caddy),
+                "clear_journal_vacuum": _tracked("clear_journal_vacuum", _vacuum_journal),
+                "run_bash": _tracked("run_bash", _run_bash),
             },
         )
 
