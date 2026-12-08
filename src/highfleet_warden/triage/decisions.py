@@ -7,8 +7,8 @@ from typing import Any
 import httpx
 
 from highfleet_warden.config import Settings
-from highfleet_warden.models import DecisionResult, FiringAlert, InvestigationReport
 from highfleet_warden.telemetry import MetricsRegistry
+from highfleet_warden.triage.models import DecisionResult, FiringAlert, InvestigationReport
 
 
 class DecisionClient:

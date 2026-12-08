@@ -7,15 +7,14 @@ import time
 from collections import deque
 
 from highfleet_warden.config import ALLOWED_ACTIONS, BLOCKED_SYSTEMD_UNITS, Settings
-from highfleet_warden.models import (
+from highfleet_warden.infra.ssh import SSHClient, SSHExecOptions
+from highfleet_warden.telemetry import MetricsRegistry
+from highfleet_warden.triage.models import (
     DecisionResult,
     FiringAlert,
     InvestigationReport,
     RemediationResult,
-    SSHExecOptions,
 )
-from highfleet_warden.ssh import SSHClient
-from highfleet_warden.telemetry import MetricsRegistry
 
 
 class ActionRateLimiter:

@@ -7,10 +7,10 @@ from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.openai import OpenAIProvider
 
 from highfleet_warden.config import Settings
-from highfleet_warden.models import InvestigationDeps, InvestigationReport
-from highfleet_warden.observability import ProxmoxInspector, query_logs, query_metrics
-from highfleet_warden.sandbox import run_monty_script
+from highfleet_warden.infra.observability import ProxmoxInspector, query_logs, query_metrics
+from highfleet_warden.infra.sandbox import run_monty_script
 from highfleet_warden.telemetry import MetricsRegistry
+from highfleet_warden.triage.models import InvestigationDeps, InvestigationReport
 
 
 def build_investigation_agent(
