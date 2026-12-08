@@ -6,7 +6,7 @@ import json
 import logging
 import sys
 from datetime import UTC, datetime
-from typing import Any, ClassVar
+from typing import ClassVar
 
 from opentelemetry import trace
 from opentelemetry.sdk.trace import TracerProvider
@@ -28,7 +28,7 @@ def configure_telemetry() -> None:
     Agent.instrument_all()
 
 
-def log_json(event: str, **fields: Any) -> None:
+def log_json(event: str, **fields: object) -> None:
     payload = {
         "ts": datetime.now(UTC).isoformat(),
         "event": event,
@@ -57,7 +57,7 @@ class MetricsRegistry:
     }
 
     def __init__(self) -> None:
-        self._counters: dict[str, int] = {name: 0 for name in self._DESCRIPTIONS}
+        self._counters: dict[str, int] = dict.fromkeys(self._DESCRIPTIONS, 0)
 
     def inc(self, name: str, amount: int = 1) -> None:
         self._counters[name] = self._counters.get(name, 0) + amount

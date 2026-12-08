@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
+import tempfile
 from dataclasses import dataclass, field
+from pathlib import Path
+
+logger = logging.getLogger("highfleet-warden")
 
 BLOCKED_SYSTEMD_UNITS: frozenset[str] = frozenset(
     {
@@ -27,23 +32,6 @@ ALLOWED_ACTIONS: tuple[str, ...] = (
     "reload_caddy",
     "clear_journal_vacuum",
 )
-
-
-def _parse_nodes(raw: str) -> dict[str, str]:
-    raw = raw.strip()
-    if not raw:
-        return {}
-    try:
-        parsed = json.loads(raw)
-        if isinstance(parsed, dict):
-            return {str(k).strip(): str(v).strip() for k, v in parsed.items() if str(k).strip() and str(v).strip()}
-    except Exception:
-        pass
-    return {}
-
-
-def _parse_user_ids(raw: str) -> frozenset[str]:
-    return frozenset(uid.strip() for uid in raw.split(",") if uid.strip().isdigit())
 
 
 @dataclass(frozen=True)
@@ -94,6 +82,26 @@ class Settings:
 
     @classmethod
     def from_env(cls) -> Settings:
+        raw_nodes = os.getenv("PVE_NODES_JSON", "").strip()
+        pve_nodes: dict[str, str] = {}
+        if raw_nodes:
+            try:
+                parsed = json.loads(raw_nodes)
+                if isinstance(parsed, dict):
+                    pve_nodes = {
+                        str(k).strip(): str(v).strip()
+                        for k, v in parsed.items()
+                        if str(k).strip() and str(v).strip()
+                    }
+            except (json.JSONDecodeError, TypeError, ValueError) as exc:
+                logger.warning("Failed to parse PVE_NODES_JSON: %s", exc)
+
+        raw_user_ids = os.getenv("TELEGRAM_ALLOWED_USER_IDS", "")
+        allowed_user_ids = frozenset(
+            uid.strip() for uid in raw_user_ids.split(",") if uid.strip().isdigit()
+        )
+        default_known_hosts = str(Path(tempfile.gettempdir()) / "warden_known_hosts")
+
         return cls(
             vm_url=os.getenv("VM_URL", "http://127.0.0.1:8428").rstrip("/"),
             vl_url=os.getenv("VL_URL", "http://127.0.0.1:9428").rstrip("/"),
@@ -107,10 +115,10 @@ class Settings:
             decision_action_threshold=float(os.getenv("DECISION_ACTION_THRESHOLD", "0.75")),
             telegram_bot_token=os.getenv("TELEGRAM_BOT_TOKEN", "").strip(),
             telegram_chat_id=os.getenv("TELEGRAM_CHAT_ID", "").strip(),
-            telegram_allowed_user_ids=_parse_user_ids(os.getenv("TELEGRAM_ALLOWED_USER_IDS", "")),
+            telegram_allowed_user_ids=allowed_user_ids,
             ssh_key_path=os.getenv("SSH_KEY_PATH", "/root/.ssh/id_ed25519"),
-            ssh_known_hosts=os.getenv("SSH_KNOWN_HOSTS", "/tmp/warden_known_hosts"),
-            pve_nodes=_parse_nodes(os.getenv("PVE_NODES_JSON", "")),
+            ssh_known_hosts=os.getenv("SSH_KNOWN_HOSTS", default_known_hosts),
+            pve_nodes=pve_nodes,
             caddy_node=os.getenv("CADDY_NODE", "").strip(),
             caddy_vmid=os.getenv("CADDY_VMID", "").strip(),
             exa_api_key=os.getenv("EXA_API_KEY", "").strip(),
