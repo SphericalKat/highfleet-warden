@@ -1,50 +1,31 @@
-"""Async SSH command runner and Proxmox alert label resolvers."""
+"""Async SSH command runner for allowlisted Proxmox nodes and LXC containers."""
 
 from __future__ import annotations
 
 import asyncio
-import re
 import shlex
-from collections.abc import Mapping
+from dataclasses import dataclass
 
 from highfleet_warden.config import Settings
-from highfleet_warden.models import SSHExecOptions, SSHResult
 
 
-def resolve_node(labels: Mapping[str, str], settings: Settings) -> str:
-    for key in ("node", "host"):
-        val = str(labels.get(key, "")).strip()
-        if val in settings.pve_nodes:
-            return val
-    instance = str(labels.get("instance", "")).strip()
-    if instance:
-        host_part = instance.split(":")[0]
-        if host_part in settings.pve_nodes:
-            return host_part
-        if host_part in settings.ip_to_node:
-            return settings.ip_to_node[host_part]
-    return ""
+@dataclass(frozen=True)
+class SSHExecOptions:
+    """Execution options for SSHClient commands."""
+
+    timeout_seconds: float = 15.0
+    use_bash: bool = False
+    stdin_bytes: bytes | None = None
+    strip_output: bool = True
 
 
-def resolve_vmid(labels: Mapping[str, str]) -> str:
-    for key in ("vmid", "id"):
-        val = str(labels.get(key, "")).strip()
-        if val.isdigit():
-            return val
-        match = re.match(r"^(?:lxc|qemu)/(\d+)$", val)
-        if match:
-            return match.group(1)
-    return ""
+@dataclass(frozen=True)
+class SSHResult:
+    """Typed result of an SSH command execution."""
 
-
-def resolve_unit(labels: Mapping[str, str]) -> str:
-    for key in ("unit", "name", "service"):
-        val = str(labels.get(key, "")).strip()
-        if val.endswith(".service"):
-            return val[:-8]
-        if key == "unit" and val:
-            return val
-    return ""
+    returncode: int
+    stdout: str
+    stderr: str
 
 
 class SSHClient:

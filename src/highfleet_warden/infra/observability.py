@@ -1,4 +1,4 @@
-"""Read-only VictoriaMetrics, VictoriaLogs, and Proxmox node inspection clients."""
+"""Read-only VictoriaMetrics, VictoriaLogs, and Proxmox node inspection adapters."""
 
 from __future__ import annotations
 
@@ -8,8 +8,7 @@ import re
 import httpx
 
 from highfleet_warden.config import Settings
-from highfleet_warden.models import SSHExecOptions
-from highfleet_warden.ssh import SSHClient
+from highfleet_warden.infra.ssh import SSHClient, SSHExecOptions
 
 
 async def query_logs(vl_url: str, logsql: str, limit: int = 20) -> str:
