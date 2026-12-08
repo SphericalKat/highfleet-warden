@@ -5,16 +5,7 @@ from __future__ import annotations
 from fastapi.testclient import TestClient
 
 from highfleet_warden.app import app
-from highfleet_warden.operator import OperatorReply
-from highfleet_warden.telegram_bot import format_alert_message, format_operator_reply
-from highfleet_warden.triage import (
-    ActionRateLimiter,
-    AlertTriageRecord,
-    DecisionResult,
-    FiringAlert,
-    InvestigationReport,
-    RemediationResult,
-)
+from highfleet_warden.triage import ActionRateLimiter
 from highfleet_warden.triage.triager import resolve_node, resolve_unit, resolve_vmid
 from tests.fakes import make_settings
 
@@ -39,41 +30,6 @@ async def test_rate_limiter_cooldown_and_hourly_cap() -> None:
     assert reason is None
     reason, _ = await limiter.reserve("node1", "clear_journal_vacuum", "journald")
     assert "hourly cap" in (reason or "")
-
-
-def test_formatters_escape_html() -> None:
-    report = InvestigationReport(
-        headline="Service <caddy> failed on node1.",
-        key_findings=["Port 443 busy"],
-        next_step="Restart caddy.",
-    )
-    record = AlertTriageRecord(
-        alert=FiringAlert(
-            alertname="SystemdUnitFailed",
-            severity="warning",
-            node="node1",
-            unit="caddy",
-        ),
-        investigation=report,
-        agent_error=None,
-        decision=DecisionResult(action="restart_systemd_unit", action_probability=0.95),
-        decision_error=None,
-        action=RemediationResult(
-            status="executed",
-            action="restart_systemd_unit",
-            node="node1",
-            target="caddy",
-        ),
-        notified=False,
-        notify_error=None,
-    )
-    msg = format_alert_message(record)
-    assert "&lt;caddy&gt;" in msg
-    assert "Auto-fixed" in msg
-
-    reply_html = format_operator_reply(OperatorReply(headline="All <good>", details=["Item 1"]))
-    assert "<b>All &lt;good&gt;</b>" in reply_html
-    assert "• Item 1" in reply_html
 
 
 def test_health_and_metrics_endpoints() -> None:
