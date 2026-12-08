@@ -40,11 +40,3 @@ class OperatorRunResult:
 
     reply: OperatorReply
     new_messages: list[ModelMessage]
-
-
-@dataclass
-class OperatorDeps:
-    """Per-run callbacks injected into the operator agent's Monty toolbox."""
-
-    on_tool: ToolCallback | None = None
-    approve: ApproveCallback | None = None

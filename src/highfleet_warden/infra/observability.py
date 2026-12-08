@@ -9,13 +9,13 @@ from pydantic import BaseModel, ConfigDict, Field
 async def query_logs(
     client: httpx.AsyncClient,
     vl_url: str,
-    logsql: str,
+    query: str,
     limit: int = 20,
 ) -> str:
     try:
         resp = await client.post(
             f"{vl_url}/select/logsql/query",
-            data={"query": logsql, "limit": str(min(max(int(limit), 1), 50))},
+            data={"query": query, "limit": str(min(max(int(limit), 1), 50))},
         )
         resp.raise_for_status()
         lines: list[str] = []
