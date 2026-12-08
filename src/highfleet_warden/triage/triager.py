@@ -12,8 +12,7 @@ from pydantic_ai.usage import UsageLimits
 
 from highfleet_warden.config import Settings
 from highfleet_warden.infra.messaging import SendResult
-from highfleet_warden.infra.proxmox import ProxmoxInspector, normalize_unit_name
-from highfleet_warden.infra.ssh import SSHClient
+from highfleet_warden.infra.proxmox import ProxmoxCluster, normalize_unit_name
 from highfleet_warden.schemas import WebhookAlert, WebhookPayload, WebhookResponse
 from highfleet_warden.telemetry import MetricsRegistry, log_json
 from highfleet_warden.triage.decisions import DecisionClient
@@ -38,8 +37,7 @@ class AlertTriager:
         *,
         settings: Settings,
         metrics: MetricsRegistry,
-        ssh: SSHClient,
-        inspector: ProxmoxInspector,
+        cluster: ProxmoxCluster,
         notify_alert: NotifyAlert,
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
@@ -47,9 +45,9 @@ class AlertTriager:
         self._metrics = metrics
         self._notify_alert = notify_alert
         self._decisions = DecisionClient(settings, metrics, http_client=http_client)
-        self._remediation = RemediationExecutor(settings, ssh, metrics)
+        self._remediation = RemediationExecutor(settings, cluster, metrics)
         self._investigator = build_investigation_agent(
-            settings, inspector, metrics, http_client=http_client
+            settings, cluster, metrics, http_client=http_client
         )
         self._last_alert_ts: dict[AlertFingerprint, float] = {}
         self._tasks: set[asyncio.Task[AlertTriageRecord]] = set()

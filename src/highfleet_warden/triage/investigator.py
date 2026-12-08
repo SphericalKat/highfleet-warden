@@ -8,7 +8,7 @@ from pydantic_ai import Agent, RunContext
 from highfleet_warden.config import Settings
 from highfleet_warden.infra.llm import build_chat_model
 from highfleet_warden.infra.observability import query_logs, query_metrics
-from highfleet_warden.infra.proxmox import ProxmoxInspector
+from highfleet_warden.infra.proxmox import ProxmoxCluster
 from highfleet_warden.infra.sandbox import run_monty_script
 from highfleet_warden.telemetry import MetricsRegistry
 from highfleet_warden.triage.models import InvestigationDeps, InvestigationReport
@@ -16,7 +16,7 @@ from highfleet_warden.triage.models import InvestigationDeps, InvestigationRepor
 
 def build_investigation_agent(
     settings: Settings,
-    inspector: ProxmoxInspector,
+    cluster: ProxmoxCluster,
     metrics: MetricsRegistry,
     http_client: httpx.AsyncClient | None = None,
 ) -> Agent[InvestigationDeps, InvestigationReport]:
@@ -65,7 +65,7 @@ def build_investigation_agent(
             return res
 
         async def _ext_inspect(node: str, vmid: str = "", unit: str = "") -> str:
-            res = await inspector.inspect_node(node=node, vmid=vmid, unit=unit)
+            res = await cluster.inspect_node(node=node, vmid=vmid, unit=unit)
             ctx.deps.collected_evidence.append(f"SSH({node}):\n{res[:1200]}")
             return res
 

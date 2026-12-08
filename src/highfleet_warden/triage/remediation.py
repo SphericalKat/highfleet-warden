@@ -3,15 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-import re
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable
 from functools import partial
 
 from highfleet_warden.config import ALLOWED_ACTIONS, Settings
-from highfleet_warden.infra.proxmox import ActionOutcome, ProxmoxActions, normalize_unit_name
-from highfleet_warden.infra.ssh import SSHClient, SSHExecOptions
+from highfleet_warden.infra.proxmox import ActionOutcome, ProxmoxCluster, normalize_unit_name
 from highfleet_warden.telemetry import MetricsRegistry
 from highfleet_warden.triage.models import (
     DecisionResult,
@@ -78,11 +76,10 @@ class ActionRateLimiter:
 class RemediationExecutor:
     """Executes non-destructive Proxmox actions gated by decision thresholds and guardrails."""
 
-    def __init__(self, settings: Settings, ssh: SSHClient, metrics: MetricsRegistry) -> None:
+    def __init__(self, settings: Settings, cluster: ProxmoxCluster, metrics: MetricsRegistry) -> None:
         self._settings = settings
-        self._ssh = ssh
+        self._cluster = cluster
         self._metrics = metrics
-        self._actions = ProxmoxActions(settings, ssh)
         self.limiter = ActionRateLimiter(
             cooldown_seconds=settings.cooldown_seconds,
             max_actions_per_hour=settings.max_actions_per_hour,
@@ -99,12 +96,16 @@ class RemediationExecutor:
         if gate_failure := self._check_decision_gates(decision):
             return gate_failure
         if decision.action == "reload_caddy":
-            return await self._reload_caddy()
+            target = f"{self._settings.caddy_vmid}-caddy"
+            return await self._execute_limited(
+                node=self._settings.caddy_node,
+                action="reload_caddy",
+                target_key=target,
+                target_label=target,
+                call=self._cluster.reload_caddy,
+            )
 
         node = (report.target_node if report and report.target_node else alert.node).strip()
-        if node not in self._settings.allowed_nodes:
-            return self._block(f"node '{node}' is not in allowlist")
-
         return await self._dispatch_node_action(decision.action, node, alert, report)
 
     def _check_decision_gates(self, decision: DecisionResult) -> RemediationResult | None:
@@ -149,7 +150,7 @@ class RemediationExecutor:
                     action=action,
                     target_key=unit,
                     target_label=unit,
-                    call=partial(self._actions.restart_systemd_unit, node, unit),
+                    call=partial(self._cluster.restart_systemd_unit, node, unit),
                 )
             case "restart_lxc_service":
                 result = await self._execute_limited(
@@ -157,7 +158,7 @@ class RemediationExecutor:
                     action=action,
                     target_key=f"{vmid}:{unit}",
                     target_label=f"lxc/{vmid}:{unit}",
-                    call=partial(self._actions.restart_lxc_service, node, vmid, unit),
+                    call=partial(self._cluster.restart_lxc_service, node, vmid, unit),
                 )
             case "restart_lxc_docker_container":
                 result = await self._execute_limited(
@@ -165,17 +166,25 @@ class RemediationExecutor:
                     action=action,
                     target_key=f"{vmid}:{container}",
                     target_label=f"lxc/{vmid}:{container}",
-                    call=partial(self._actions.restart_lxc_docker_container, node, vmid, container),
+                    call=partial(
+                        self._cluster.restart_lxc_docker_container, node, vmid, container
+                    ),
                 )
             case "start_guest":
-                result = await self._start_guest(node, vmid)
+                result = await self._execute_limited(
+                    node=node,
+                    action=action,
+                    target_key=vmid,
+                    target_label=vmid,
+                    call=partial(self._cluster.start_onboot_guest, node, vmid),
+                )
             case "restart_guest":
                 result = await self._execute_limited(
                     node=node,
                     action=action,
                     target_key=vmid,
                     target_label=vmid,
-                    call=partial(self._actions.power_guest, node, vmid, "reboot"),
+                    call=partial(self._cluster.power_guest, node, vmid, "reboot"),
                 )
             case "clear_journal_vacuum":
                 result = await self._execute_limited(
@@ -183,48 +192,9 @@ class RemediationExecutor:
                     action=action,
                     target_key="journald",
                     target_label="journald",
-                    call=partial(self._actions.vacuum_journal, node),
+                    call=partial(self._cluster.vacuum_journal, node),
                 )
         return result
-
-    async def _start_guest(self, node: str, vmid: str) -> RemediationResult:
-        if not vmid.isdigit():
-            return self._block(f"invalid vmid '{vmid}'")
-        cfg_res = await self._ssh.run(
-            node,
-            f"pct config {vmid} 2>/dev/null || qm config {vmid} 2>/dev/null",
-            SSHExecOptions(timeout_seconds=10.0),
-        )
-        if cfg_res.returncode != 0 or not re.search(r"^onboot:\s*1\b", cfg_res.stdout, re.MULTILINE):
-            return self._block(f"guest {vmid} does not have onboot: 1")
-        st_res = await self._ssh.run(
-            node,
-            f"pct status {vmid} 2>/dev/null || qm status {vmid} 2>/dev/null",
-            SSHExecOptions(timeout_seconds=10.0),
-        )
-        if st_res.returncode != 0 or "stopped" not in st_res.stdout:
-            return self._block(f"guest {vmid} is not stopped ({st_res.stdout})")
-        return await self._execute_limited(
-            node=node,
-            action="start_guest",
-            target_key=vmid,
-            target_label=vmid,
-            call=partial(self._actions.power_guest, node, vmid, "start"),
-        )
-
-    async def _reload_caddy(self) -> RemediationResult:
-        node = self._settings.caddy_node
-        vmid = self._settings.caddy_vmid
-        if not node or not vmid.isdigit() or node not in self._settings.allowed_nodes:
-            return self._block("CADDY_NODE and CADDY_VMID are not configured")
-        target = f"{vmid}-caddy"
-        return await self._execute_limited(
-            node=node,
-            action="reload_caddy",
-            target_key=target,
-            target_label=target,
-            call=self._actions.reload_caddy,
-        )
 
     async def _execute_limited(
         self,
