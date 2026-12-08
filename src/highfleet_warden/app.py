@@ -11,8 +11,8 @@ from fastapi.responses import PlainTextResponse
 
 from highfleet_warden import __version__
 from highfleet_warden.config import Settings
-from highfleet_warden.infra.proxmox import ProxmoxInspector
-from highfleet_warden.infra.ssh import SSHClient
+from highfleet_warden.infra.proxmox import ProxmoxCluster
+from highfleet_warden.infra.ssh import SSHShell
 from highfleet_warden.operator import Operator
 from highfleet_warden.schemas import HealthResponse, WebhookPayload, WebhookResponse
 from highfleet_warden.telegram_bot import TelegramRuntime
@@ -23,13 +23,11 @@ configure_telemetry()
 settings = Settings.from_env()
 metrics = MetricsRegistry()
 http_client = httpx.AsyncClient()
-ssh = SSHClient(settings)
-inspector = ProxmoxInspector(settings, ssh)
+cluster = ProxmoxCluster(settings, SSHShell(settings))
 
 operator = Operator(
     settings=settings,
-    ssh=ssh,
-    inspector=inspector,
+    cluster=cluster,
     metrics=metrics,
     http_client=http_client,
 )
@@ -37,8 +35,7 @@ telegram = TelegramRuntime(settings=settings, metrics=metrics, run_operator=oper
 triager = AlertTriager(
     settings=settings,
     metrics=metrics,
-    ssh=ssh,
-    inspector=inspector,
+    cluster=cluster,
     notify_alert=telegram.send_alert,
     http_client=http_client,
 )

@@ -7,9 +7,7 @@ import difflib
 import html
 import json
 import re
-import shlex
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
 from functools import partial
 from typing import Any
 
@@ -18,17 +16,9 @@ from pydantic import BaseModel, Field
 
 from highfleet_warden.config import Settings
 from highfleet_warden.infra.observability import query_logs, query_metrics
-from highfleet_warden.infra.proxmox import ActionOutcome, ProxmoxActions, ProxmoxInspector
-from highfleet_warden.infra.ssh import SSHClient, SSHExecOptions
+from highfleet_warden.infra.proxmox import ActionOutcome, ProxmoxCluster
 from highfleet_warden.operator.models import ApprovalDecision, OperatorDeps
 from highfleet_warden.telemetry import log_json
-
-
-@dataclass(frozen=True)
-class _TargetCheck:
-    node: str
-    vmid: str
-    error: str = ""
 
 
 class _ExaContentItem(BaseModel):
@@ -56,20 +46,17 @@ class OperatorToolbox:
     def __init__(
         self,
         settings: Settings,
-        ssh: SSHClient,
-        inspector: ProxmoxInspector,
+        cluster: ProxmoxCluster,
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self._settings = settings
-        self._ssh = ssh
-        self._inspector = inspector
+        self._cluster = cluster
         self._http_client = http_client
-        self._actions = ProxmoxActions(settings, ssh)
 
     def build_lookup(self, deps: OperatorDeps) -> dict[str, Callable[..., Any]]:
         raw: dict[str, Callable[..., Awaitable[str]]] = {
-            "inspect_proxmox_node": self._inspector.inspect_node,
-            "list_guests": self._inspector.list_guests,
+            "inspect_proxmox_node": self._cluster.inspect_node,
+            "list_guests": self._cluster.list_guests,
             "query_victorialogs": partial(query_logs, self._settings.vl_url, client=self._http_client),
             "query_victoriametrics": partial(
                 query_metrics, self._settings.vm_url, client=self._http_client
@@ -84,16 +71,16 @@ class OperatorToolbox:
                 search_web, self._settings.exa_mcp_url, client=self._http_client
             ),
             "fetch_url": partial(fetch_url, client=self._http_client),
-            "restart_systemd_unit": self._action_tool(self._actions.restart_systemd_unit),
-            "restart_lxc_service": self._action_tool(self._actions.restart_lxc_service),
+            "restart_systemd_unit": self._action_tool(self._cluster.restart_systemd_unit),
+            "restart_lxc_service": self._action_tool(self._cluster.restart_lxc_service),
             "restart_lxc_docker_container": self._action_tool(
-                self._actions.restart_lxc_docker_container
+                self._cluster.restart_lxc_docker_container
             ),
-            "start_guest": self._action_tool(partial(self._actions.power_guest, verb="start")),
-            "stop_guest": self._action_tool(partial(self._actions.power_guest, verb="stop")),
-            "restart_guest": self._action_tool(partial(self._actions.power_guest, verb="reboot")),
-            "reload_caddy": self._action_tool(self._actions.reload_caddy),
-            "clear_journal_vacuum": self._action_tool(self._actions.vacuum_journal),
+            "start_guest": self._action_tool(partial(self._cluster.power_guest, verb="start")),
+            "stop_guest": self._action_tool(partial(self._cluster.power_guest, verb="stop")),
+            "restart_guest": self._action_tool(partial(self._cluster.power_guest, verb="reboot")),
+            "reload_caddy": self._action_tool(self._cluster.reload_caddy),
+            "clear_journal_vacuum": self._action_tool(self._cluster.vacuum_journal),
             "run_bash": partial(self.run_bash, deps),
         }
         return {name: self._tracked(deps, name, fn) for name, fn in raw.items()}
@@ -101,66 +88,26 @@ class OperatorToolbox:
     async def read_file(
         self, node: str, path: str, vmid: str = "", start_line: int = 1, end_line: int = 200
     ) -> str:
-        p = str(path).strip()
-        if not p:
-            return "error: empty path"
-        start = max(1, int(start_line))
-        end = max(start, min(int(end_line), start + 399))
-        cmd = f"awk 'NR>={start} && NR<={end} {{printf \"%d: %s\\n\", NR, $0}}' {shlex.quote(p)}"
-        res = await self._ssh.run_target(node, cmd, vmid=vmid)
-        if res.returncode != 0:
-            return f"error (rc={res.returncode}): {res.stderr or res.stdout}"
-        return (res.stdout or "(empty file or line range)")[:5000]
+        return await self._cluster.read_file(
+            node, path, vmid=vmid, start_line=start_line, end_line=end_line
+        )
 
     async def list_dir(self, node: str, path: str, vmid: str = "", depth: int = 2) -> str:
-        p = str(path).strip()
-        if not p:
-            return "error: empty path"
-        d = max(1, min(int(depth), 4))
-        cmd = (
-            f"ls -la {shlex.quote(p)} | head -n 100"
-            if d == 1
-            else f"find {shlex.quote(p)} -maxdepth {d} 2>/dev/null | head -n 120"
-        )
-        res = await self._ssh.run_target(node, cmd, vmid=vmid)
-        if res.returncode != 0 and not res.stdout:
-            return f"error (rc={res.returncode}): {res.stderr}"
-        return (res.stdout or "(empty directory)")[:4500]
+        return await self._cluster.list_dir(node, path, vmid=vmid, depth=depth)
 
     async def find_files(
         self, node: str, path: str, pattern: str = "*", vmid: str = "", max_results: int = 50
     ) -> str:
-        p = str(path).strip()
-        pat = str(pattern).strip() or "*"
-        if not p:
-            return "error: empty path"
-        lim = max(1, min(int(max_results), 100))
-        cmd = f"find {shlex.quote(p)} -name {shlex.quote(pat)} 2>/dev/null | head -n {lim}"
-        res = await self._ssh.run_target(node, cmd, vmid=vmid)
-        if res.returncode != 0 and not res.stdout:
-            return f"error (rc={res.returncode}): {res.stderr}"
-        return (res.stdout or "(no matching files)")[:4500]
+        return await self._cluster.find_files(
+            node, path, pattern=pattern, vmid=vmid, max_results=max_results
+        )
 
     async def grep_search(
         self, node: str, pattern: str, path: str, vmid: str = "", max_results: int = 50
     ) -> str:
-        p = str(path).strip()
-        pat = str(pattern).strip()
-        if not p or not pat:
-            return "error: path and pattern are required"
-        lim = max(1, min(int(max_results), 100))
-        cmd = (
-            f"if command -v rg >/dev/null 2>&1; then "
-            f"rg -n --no-heading -e {shlex.quote(pat)} {shlex.quote(p)} 2>/dev/null; "
-            f"else grep -rnE -e {shlex.quote(pat)} {shlex.quote(p)} 2>/dev/null; fi "
-            f"| head -n {lim}"
+        return await self._cluster.grep_search(
+            node, pattern, path, vmid=vmid, max_results=max_results
         )
-        res = await self._ssh.run_target(
-            node, cmd, vmid=vmid, options=SSHExecOptions(timeout_seconds=20.0)
-        )
-        if res.returncode not in (0, 1) and not res.stdout:
-            return f"error (rc={res.returncode}): {res.stderr}"
-        return (res.stdout or "(no matches)")[:5000]
 
     async def write_file(
         self,
@@ -171,37 +118,29 @@ class OperatorToolbox:
         vmid: str = "",
         overwrite: bool = False,
     ) -> str:
-        target_check = self._validate_target(node, vmid)
+        node_s = str(node).strip()
+        vmid_s = str(vmid).strip()
         p = str(path).strip()
-        if target_check.error or not p:
-            return target_check.error or "blocked: empty path"
-        node_s, vmid_s = target_check.node, target_check.vmid
+        if reason := self._cluster.target_error(node_s, vmid_s):
+            return reason
+        if not p:
+            return "blocked: empty path"
 
-        if not overwrite:
-            chk = await self._ssh.run_target(
-                node_s, f"test -e {shlex.quote(p)} && echo EXISTS || echo MISSING", vmid=vmid_s
-            )
-            if chk.returncode == 0 and "EXISTS" in chk.stdout:
-                return f"error: {p} already exists (pass overwrite=True to replace)"
+        if not overwrite and await self._cluster.path_exists(node_s, p, vmid_s):
+            return f"error: {p} already exists (pass overwrite=True to replace)"
 
-        target = f"{node_s} / lxc/{vmid_s}" if vmid_s else node_s
         data = str(content)
         preview = f"Path: {p} ({len(data)} bytes, {len(data.splitlines())} lines)\n\n{data[:2400]}"
-        decision = await self._request_approval(deps, "Approve write_file?", target, preview)
+        decision = await self._request_approval(
+            deps, "Approve write_file?", _target_label(node_s, vmid_s), preview
+        )
         if not decision.approved:
             return decision.reason
 
-        res = await self._ssh.run_target(
-            node_s,
-            _atomic_write_command(p),
-            vmid=vmid_s,
-            options=SSHExecOptions(timeout_seconds=20.0, stdin_bytes=data.encode("utf-8")),
-        )
-        return (
-            f"ok: wrote {len(data)} bytes to {p}"
-            if res.returncode == 0
-            else f"failed (rc={res.returncode}): {res.stderr or res.stdout}"
-        )
+        outcome = await self._cluster.write_file(node_s, p, data, vmid_s)
+        if outcome.status == "executed":
+            return f"ok: wrote {len(data)} bytes to {p}"
+        return _outcome_line(outcome)
 
     async def edit_file(
         self,
@@ -212,27 +151,23 @@ class OperatorToolbox:
         replacement: str,
         vmid: str = "",
     ) -> str:
-        target_check = self._validate_target(node, vmid)
+        node_s = str(node).strip()
+        vmid_s = str(vmid).strip()
         p = str(path).strip()
-        if target_check.error or not p or not target_text:
-            return target_check.error or "blocked: path and target text are required"
-        node_s, vmid_s = target_check.node, target_check.vmid
+        reason = self._cluster.target_error(node_s, vmid_s)
+        if reason or not p or not target_text:
+            return reason or "blocked: path and target text are required"
 
-        read_res = await self._ssh.run_target(
-            node_s,
-            f"cat {shlex.quote(p)}",
-            vmid=vmid_s,
-            options=SSHExecOptions(timeout_seconds=15.0, strip_output=False),
-        )
-        if read_res.returncode != 0:
-            return f"error reading {p} (rc={read_res.returncode}): {read_res.stderr.strip()}"
-        if target_text not in read_res.stdout:
+        read = await self._cluster.read_text(node_s, p, vmid_s)
+        if read.status != "executed":
+            return f"error reading {p} (rc={read.returncode}): {read.stderr.strip()}"
+        if target_text not in read.stdout:
             return f"error: target text not found in {p}"
 
-        updated = read_res.stdout.replace(target_text, replacement)
+        updated = read.stdout.replace(target_text, replacement)
         diff_lines = list(
             difflib.unified_diff(
-                read_res.stdout.splitlines(keepends=True),
+                read.stdout.splitlines(keepends=True),
                 updated.splitlines(keepends=True),
                 fromfile=f"a/{p}",
                 tofile=f"b/{p}",
@@ -240,24 +175,16 @@ class OperatorToolbox:
             )
         )
         diff_preview = "".join(diff_lines)[:2600] or f"Update {p}"
-        target = f"{node_s} / lxc/{vmid_s}" if vmid_s else node_s
         decision = await self._request_approval(
-            deps, "Approve edit_file?", target, diff_preview
+            deps, "Approve edit_file?", _target_label(node_s, vmid_s), diff_preview
         )
         if not decision.approved:
             return decision.reason
 
-        write_res = await self._ssh.run_target(
-            node_s,
-            _atomic_write_command(p),
-            vmid=vmid_s,
-            options=SSHExecOptions(timeout_seconds=20.0, stdin_bytes=updated.encode("utf-8")),
-        )
-        return (
-            f"ok: updated {p}"
-            if write_res.returncode == 0
-            else f"failed (rc={write_res.returncode}): {write_res.stderr or write_res.stdout}"
-        )
+        write = await self._cluster.write_file(node_s, p, updated, vmid_s)
+        if write.status == "executed":
+            return f"ok: updated {p}"
+        return _outcome_line(write)
 
     async def run_bash(
         self,
@@ -267,32 +194,28 @@ class OperatorToolbox:
         vmid: str = "",
         timeout_seconds: int = 30,
     ) -> str:
-        target_check = self._validate_target(node, vmid)
+        node_s = str(node).strip()
+        vmid_s = str(vmid).strip()
         cmd_str = str(command).strip()
-        if target_check.error or not cmd_str:
-            return target_check.error or "blocked: empty command"
-        node_s, vmid_s = target_check.node, target_check.vmid
-        clamped_timeout = max(5.0, min(float(timeout_seconds), 120.0))
+        if reason := self._cluster.target_error(node_s, vmid_s):
+            return reason
+        if not cmd_str:
+            return "blocked: empty command"
 
-        target = f"{node_s} / lxc/{vmid_s}" if vmid_s else node_s
-        decision = await self._request_approval(
-            deps, "Approve bash command?", target, cmd_str
-        )
+        target = _target_label(node_s, vmid_s)
+        decision = await self._request_approval(deps, "Approve bash command?", target, cmd_str)
         if not decision.approved:
             return decision.reason
 
-        res = await self._ssh.run_target(
-            node_s,
-            cmd_str,
-            vmid=vmid_s,
-            options=SSHExecOptions(timeout_seconds=clamped_timeout, use_bash=True),
+        outcome = await self._cluster.run_shell(
+            node_s, cmd_str, vmid=vmid_s, timeout_seconds=float(timeout_seconds)
         )
-        log_json("operator_bash_executed", target=target, rc=res.returncode)
-        parts = [f"rc={res.returncode}"]
-        if res.stdout:
-            parts.append(f"stdout:\n{res.stdout[:3500]}")
-        if res.stderr:
-            parts.append(f"stderr:\n{res.stderr[:1500]}")
+        log_json("operator_bash_executed", target=target, rc=outcome.returncode)
+        parts = [f"rc={outcome.returncode}"]
+        if outcome.stdout:
+            parts.append(f"stdout:\n{outcome.stdout[:3500]}")
+        if outcome.stderr:
+            parts.append(f"stderr:\n{outcome.stderr[:1500]}")
         return "\n".join(parts)
 
     async def _request_approval(
@@ -302,15 +225,6 @@ class OperatorToolbox:
             return ApprovalDecision(approved=False, reason="denied: no approval handler configured")
         return await deps.approve(title, target, preview)
 
-    def _validate_target(self, node: str, vmid: str) -> _TargetCheck:
-        node_s = str(node).strip()
-        vmid_s = str(vmid).strip()
-        if node_s not in self._settings.allowed_nodes:
-            return _TargetCheck(node_s, vmid_s, f"blocked: invalid node '{node_s}'")
-        if vmid_s and not vmid_s.isdigit():
-            return _TargetCheck(node_s, vmid_s, f"blocked: invalid vmid '{vmid_s}'")
-        return _TargetCheck(node_s, vmid_s)
-
     def _action_tool(
         self, action: Callable[..., Awaitable[ActionOutcome]]
     ) -> Callable[..., Awaitable[str]]:
@@ -318,9 +232,7 @@ class OperatorToolbox:
             outcome = await action(*args, **kwargs)
             if outcome.status == "executed":
                 return outcome.stdout or "ok"
-            if outcome.status == "blocked":
-                return f"blocked: {outcome.reason}"
-            return f"failed (rc={outcome.returncode}): {outcome.stderr or outcome.stdout}"
+            return _outcome_line(outcome)
 
         return _run
 
@@ -341,19 +253,16 @@ class OperatorToolbox:
         return _wrapper
 
 
-def _atomic_write_command(path: str) -> str:
-    """Build a shell command that writes stdin to a temp file and renames it into place."""
-    quoted = shlex.quote(path)
-    directory = f'"$(dirname {quoted})"'
-    return " && ".join(
-        [
-            f"mkdir -p {directory}",
-            f'tmp="$(mktemp {directory}/.warden.XXXXXX)"',
-            """trap 'rm -f "$tmp"' EXIT""",
-            'cat > "$tmp"',
-            f'mv -f "$tmp" {quoted}',
-        ]
-    )
+def _target_label(node: str, vmid: str) -> str:
+    """Describe an approval target for one node or one LXC container."""
+    return f"{node} / lxc/{vmid}" if vmid else node
+
+
+def _outcome_line(outcome: ActionOutcome) -> str:
+    """Render a blocked or failed cluster outcome as an operator-facing line."""
+    if outcome.status == "blocked":
+        return f"blocked: {outcome.reason}"
+    return f"failed (rc={outcome.returncode}): {outcome.stderr or outcome.stdout}"
 
 
 async def fetch_url(
