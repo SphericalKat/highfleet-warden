@@ -9,9 +9,9 @@ import time
 from pydantic_ai.usage import UsageLimits
 
 from highfleet_warden.config import Settings
+from highfleet_warden.infra.messaging import AlertSender
 from highfleet_warden.infra.observability import ProxmoxInspector
 from highfleet_warden.infra.ssh import SSHClient
-from highfleet_warden.telegram_bot import TelegramRuntime
 from highfleet_warden.telemetry import MetricsRegistry, log_json
 from highfleet_warden.triage.decisions import DecisionClient
 from highfleet_warden.triage.investigator import build_investigation_agent
@@ -39,11 +39,11 @@ class AlertTriager:
         metrics: MetricsRegistry,
         ssh: SSHClient,
         inspector: ProxmoxInspector,
-        bot: TelegramRuntime,
+        send_alert: AlertSender,
     ) -> None:
         self._settings = settings
         self._metrics = metrics
-        self._bot = bot
+        self._send_alert = send_alert
         self._decisions = DecisionClient(settings, metrics)
         self._remediation = RemediationExecutor(settings, ssh, metrics)
         self._investigator = build_investigation_agent(settings, inspector, metrics)
@@ -104,7 +104,7 @@ class AlertTriager:
         msg_html = format_alert_message(
             alert, report, agent_error, decision, decision_error, action_result
         )
-        send_res = await self._bot.send_message(msg_html)
+        send_res = await self._send_alert(msg_html)
 
         record = AlertTriageRecord(
             alert=alert,
@@ -143,7 +143,7 @@ def format_alert_message(
     if action_result.status != "executed" and report and report.manual_command:
         blocks.append(f"<b>Command</b>\n<pre>{esc(report.manual_command)}</pre>")
 
-    return "\n\n".join(blocks)[:3900]
+    return "\n\n".join(blocks)
 
 
 def _format_investigation_blocks(

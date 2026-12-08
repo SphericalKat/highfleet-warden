@@ -45,7 +45,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     operator = Operator(settings=cfg, ssh=ssh, inspector=inspector, metrics=metrics)
     telegram = TelegramRuntime(settings=cfg, metrics=metrics, run_operator=operator.run)
     triager = AlertTriager(
-        settings=cfg, metrics=metrics, ssh=ssh, inspector=inspector, bot=telegram
+        settings=cfg,
+        metrics=metrics,
+        ssh=ssh,
+        inspector=inspector,
+        send_alert=telegram.send_message,
     )
 
     @contextlib.asynccontextmanager
