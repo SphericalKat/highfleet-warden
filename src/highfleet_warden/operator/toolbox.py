@@ -18,7 +18,7 @@ import httpx
 from highfleet_warden.config import BLOCKED_SYSTEMD_UNITS, Settings
 from highfleet_warden.infra.observability import ProxmoxInspector, query_logs, query_metrics
 from highfleet_warden.infra.ssh import SSHClient, SSHExecOptions
-from highfleet_warden.operator.models import OperatorDeps, OperatorUI
+from highfleet_warden.operator.models import OperatorDeps
 from highfleet_warden.telemetry import log_json
 
 
@@ -37,12 +37,10 @@ class OperatorToolbox:
         settings: Settings,
         ssh: SSHClient,
         inspector: ProxmoxInspector,
-        ui: OperatorUI,
     ) -> None:
         self._settings = settings
         self._ssh = ssh
         self._inspector = inspector
-        self._ui = ui
 
     def build_lookup(self, deps: OperatorDeps) -> dict[str, Callable[..., Any]]:
         raw: dict[str, Callable[..., Awaitable[str]]] = {
@@ -159,9 +157,9 @@ class OperatorToolbox:
         target = f"{node_s} / lxc/{vmid_s}" if vmid_s else node_s
         data = str(content)
         preview = f"Path: {p} ({len(data)} bytes, {len(data.splitlines())} lines)\n\n{data[:2400]}"
-        outcome = await self._ui.request_approval(deps, "Approve write_file?", target, preview)
-        if not outcome.approved:
-            return outcome.reason
+        approved, reason = await self._request_approval(deps, "Approve write_file?", target, preview)
+        if not approved:
+            return reason
 
         cmd = f'mkdir -p "$(dirname {shlex.quote(p)})" && cat > {shlex.quote(p)}'
         res = await self._ssh.run_target(
@@ -169,12 +167,6 @@ class OperatorToolbox:
             cmd,
             vmid=vmid_s,
             options=SSHExecOptions(timeout_seconds=20.0, stdin_bytes=data.encode("utf-8")),
-        )
-        badge = "✅ Approved" if res.returncode == 0 else "⚠️ Approved"
-        await self._ui.edit_message(
-            deps.chat_id,
-            outcome.message_id,
-            f"{outcome.prompt_html}\n\n<b>Status:</b> {badge} (write exit {res.returncode})",
         )
         return (
             f"ok: wrote {len(data)} bytes to {p}"
@@ -220,21 +212,17 @@ class OperatorToolbox:
         )
         diff_preview = "".join(diff_lines)[:2600] or f"Update {p}"
         target = f"{node_s} / lxc/{vmid_s}" if vmid_s else node_s
-        outcome = await self._ui.request_approval(deps, "Approve edit_file?", target, diff_preview)
-        if not outcome.approved:
-            return outcome.reason
+        approved, reason = await self._request_approval(
+            deps, "Approve edit_file?", target, diff_preview
+        )
+        if not approved:
+            return reason
 
         write_res = await self._ssh.run_target(
             node_s,
             f"cat > {shlex.quote(p)}",
             vmid=vmid_s,
             options=SSHExecOptions(timeout_seconds=20.0, stdin_bytes=updated.encode("utf-8")),
-        )
-        badge = "✅ Approved" if write_res.returncode == 0 else "⚠️ Approved"
-        await self._ui.edit_message(
-            deps.chat_id,
-            outcome.message_id,
-            f"{outcome.prompt_html}\n\n<b>Status:</b> {badge} (edit exit {write_res.returncode})",
         )
         return (
             f"ok: updated {p}"
@@ -342,9 +330,11 @@ class OperatorToolbox:
         clamped_timeout = max(5.0, min(float(timeout_seconds), 120.0))
 
         target = f"{node_s} / lxc/{vmid_s}" if vmid_s else node_s
-        outcome = await self._ui.request_approval(deps, "Approve bash command?", target, cmd_str)
-        if not outcome.approved:
-            return outcome.reason
+        approved, reason = await self._request_approval(
+            deps, "Approve bash command?", target, cmd_str
+        )
+        if not approved:
+            return reason
 
         res = await self._ssh.run_target(
             node_s,
@@ -352,19 +342,20 @@ class OperatorToolbox:
             vmid=vmid_s,
             options=SSHExecOptions(timeout_seconds=clamped_timeout, use_bash=True),
         )
-        badge = "✅ Approved" if res.returncode == 0 else "⚠️ Approved"
-        await self._ui.edit_message(
-            deps.chat_id,
-            outcome.message_id,
-            f"{outcome.prompt_html}\n\n<b>Status:</b> {badge} (exit {res.returncode})",
-        )
-        log_json("telegram_bash_executed", target=target, rc=res.returncode)
+        log_json("operator_bash_executed", target=target, rc=res.returncode)
         parts = [f"rc={res.returncode}"]
         if res.stdout:
             parts.append(f"stdout:\n{res.stdout[:3500]}")
         if res.stderr:
             parts.append(f"stderr:\n{res.stderr[:1500]}")
         return "\n".join(parts)
+
+    async def _request_approval(
+        self, deps: OperatorDeps, title: str, target: str, preview: str
+    ) -> tuple[bool, str]:
+        if deps.approve is None:
+            return False, "denied: no approval handler configured"
+        return await deps.approve(title, target, preview)
 
     def _validate_target(self, node: str, vmid: str) -> _TargetCheck:
         node_s = str(node).strip()
@@ -382,10 +373,11 @@ class OperatorToolbox:
         fn: Callable[..., Awaitable[str]],
     ) -> Callable[..., Awaitable[str]]:
         async def _wrapper(*args: object, **kwargs: object) -> str:
-            arg_parts = [str(a)[:60] for a in args if str(a)]
-            kw_parts = [f"{k}={str(v)[:50]}" for k, v in kwargs.items() if str(v)]
-            args_str = ", ".join((arg_parts + kw_parts)[:3])
-            await self._ui.report_tool(deps, f"{name}({args_str})")
+            if deps.on_tool is not None:
+                arg_parts = [str(a)[:60] for a in args if str(a)]
+                kw_parts = [f"{k}={str(v)[:50]}" for k, v in kwargs.items() if str(v)]
+                args_str = ", ".join((arg_parts + kw_parts)[:3])
+                await deps.on_tool(f"{name}({args_str})")
             return await fn(*args, **kwargs)
 
         return _wrapper
