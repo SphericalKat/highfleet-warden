@@ -1,8 +1,11 @@
-"""Interactive Telegram SRE operator agent with Proxmox, file, search, web, and approval-gated tools."""
+"""Operator Monty sandbox toolbox: Proxmox, file, search, web research, and approval-gated tools."""
 
 from __future__ import annotations
 
+import contextlib
 import difflib
+import html
+import json
 import re
 import shlex
 from collections.abc import Awaitable, Callable
@@ -10,71 +13,13 @@ from dataclasses import dataclass
 from functools import partial
 from typing import Any
 
-from pydantic_ai import Agent, RunContext
-from pydantic_ai.models.openai import OpenAIChatModel
-from pydantic_ai.providers.openai import OpenAIProvider
+import httpx
 
 from highfleet_warden.config import BLOCKED_SYSTEMD_UNITS, Settings
-from highfleet_warden.models import OperatorDeps, OperatorReply, SSHExecOptions
-from highfleet_warden.observability import ProxmoxInspector, query_logs, query_metrics
-from highfleet_warden.sandbox import run_monty_script
-from highfleet_warden.ssh import SSHClient
-from highfleet_warden.telegram import TelegramClient
-from highfleet_warden.telemetry import MetricsRegistry, log_json
-from highfleet_warden.web import fetch_url, search_web
-
-
-def build_operator_agent(
-    settings: Settings,
-    ssh: SSHClient,
-    inspector: ProxmoxInspector,
-    telegram: TelegramClient,
-    metrics: MetricsRegistry,
-) -> Agent[OperatorDeps, OperatorReply]:
-    provider = OpenAIProvider(
-        base_url=settings.litellm_url,
-        api_key=settings.litellm_api_key or "not-set",
-    )
-    model = OpenAIChatModel(settings.warden_model, provider=provider)
-    nodes_desc = ", ".join(sorted(settings.allowed_nodes)) or "configured Proxmox nodes"
-    toolbox = OperatorToolbox(settings, ssh, inspector, telegram)
-
-    agent: Agent[OperatorDeps, OperatorReply] = Agent(
-        model=model,
-        deps_type=OperatorDeps,
-        output_type=OperatorReply,
-        system_prompt=(
-            f"You are highfleet-warden, the interactive SRE assistant for the Proxmox VE cluster ({nodes_desc}). "
-            "Use `run_operator_code` (Pydantic Monty sandbox) to inspect or execute operations requested "
-            "by the cluster owner via Telegram.\n"
-            "Available async external functions inside `run_operator_code`:\n"
-            "- Cluster & observability (read-only): inspect_proxmox_node(node, vmid='', unit=''), "
-            "list_guests(node), query_victorialogs(query, limit=20), query_victoriametrics(promql).\n"
-            "- Files & search (read-only, no approval needed): read_file(node, path, vmid='', start_line=1, end_line=200), "
-            "list_dir(node, path, vmid='', depth=2), find_files(node, path, pattern='*', vmid='', max_results=50), "
-            "grep_search(node, pattern, path, vmid='', max_results=50).\n"
-            "- Web research (read-only, no approval needed): search_web(query, max_results=5), fetch_url(url, max_chars=8000).\n"
-            "- Structured Proxmox actions: restart_systemd_unit(node, unit), restart_lxc_service(node, vmid, unit), "
-            "restart_lxc_docker_container(node, vmid, container), start_guest(node, vmid), stop_guest(node, vmid), "
-            "restart_guest(node, vmid), reload_caddy(), clear_journal_vacuum(node).\n"
-            "- Approval-gated tools (pause and send Approve/Deny buttons on Telegram before running): "
-            "run_bash(node, command, vmid='', timeout_seconds=30), "
-            "write_file(node, path, content, vmid='', overwrite=False), "
-            "edit_file(node, path, target, replacement, vmid='').\n"
-            "Use read-only tools first to gather context without interrupting the user. "
-            "Combine related shell steps into one clear `run_bash` call instead of sending multiple prompts. "
-            "If the user denies an approval prompt, respect the denial and do not retry it. "
-            "Write short, clear, human-friendly replies with up to 5 crisp bullets and no em dashes."
-        ),
-    )
-
-    @agent.tool
-    async def run_operator_code(ctx: RunContext[OperatorDeps], code: str) -> str:
-        """Run a Python script in the Pydantic Monty sandbox with Proxmox, file, search, web, and approval-gated tools."""
-        metrics.inc("agent_tool_calls_total")
-        return await run_monty_script(code, external_lookup=toolbox.build_lookup(ctx.deps))
-
-    return agent
+from highfleet_warden.infra.observability import ProxmoxInspector, query_logs, query_metrics
+from highfleet_warden.infra.ssh import SSHClient, SSHExecOptions
+from highfleet_warden.operator.models import OperatorDeps, OperatorUI
+from highfleet_warden.telemetry import log_json
 
 
 @dataclass(frozen=True)
@@ -85,19 +30,19 @@ class _TargetCheck:
 
 
 class OperatorToolbox:
-    """Cohesive set of Proxmox, file, search, and approval-gated tools for the operator sandbox."""
+    """Cohesive set of Proxmox, file, search, web, and approval-gated tools for the operator sandbox."""
 
     def __init__(
         self,
         settings: Settings,
         ssh: SSHClient,
         inspector: ProxmoxInspector,
-        telegram: TelegramClient,
+        ui: OperatorUI,
     ) -> None:
         self._settings = settings
         self._ssh = ssh
         self._inspector = inspector
-        self._telegram = telegram
+        self._ui = ui
 
     def build_lookup(self, deps: OperatorDeps) -> dict[str, Callable[..., Any]]:
         raw: dict[str, Callable[..., Awaitable[str]]] = {
@@ -182,7 +127,9 @@ class OperatorToolbox:
             f"else grep -rnE -e {shlex.quote(pat)} {shlex.quote(p)} 2>/dev/null; fi "
             f"| head -n {lim}"
         )
-        res = await self._ssh.run_target(node, cmd, vmid=vmid, options=SSHExecOptions(timeout_seconds=20.0))
+        res = await self._ssh.run_target(
+            node, cmd, vmid=vmid, options=SSHExecOptions(timeout_seconds=20.0)
+        )
         if res.returncode not in (0, 1) and not res.stdout:
             return f"error (rc={res.returncode}): {res.stderr}"
         return (res.stdout or "(no matches)")[:5000]
@@ -212,7 +159,7 @@ class OperatorToolbox:
         target = f"{node_s} / lxc/{vmid_s}" if vmid_s else node_s
         data = str(content)
         preview = f"Path: {p} ({len(data)} bytes, {len(data.splitlines())} lines)\n\n{data[:2400]}"
-        outcome = await self._telegram.request_approval(deps, "Approve write_file?", target, preview)
+        outcome = await self._ui.request_approval(deps, "Approve write_file?", target, preview)
         if not outcome.approved:
             return outcome.reason
 
@@ -224,7 +171,7 @@ class OperatorToolbox:
             options=SSHExecOptions(timeout_seconds=20.0, stdin_bytes=data.encode("utf-8")),
         )
         badge = "✅ Approved" if res.returncode == 0 else "⚠️ Approved"
-        await self._telegram.edit_message(
+        await self._ui.edit_message(
             deps.chat_id,
             outcome.message_id,
             f"{outcome.prompt_html}\n\n<b>Status:</b> {badge} (write exit {res.returncode})",
@@ -273,7 +220,7 @@ class OperatorToolbox:
         )
         diff_preview = "".join(diff_lines)[:2600] or f"Update {p}"
         target = f"{node_s} / lxc/{vmid_s}" if vmid_s else node_s
-        outcome = await self._telegram.request_approval(deps, "Approve edit_file?", target, diff_preview)
+        outcome = await self._ui.request_approval(deps, "Approve edit_file?", target, diff_preview)
         if not outcome.approved:
             return outcome.reason
 
@@ -284,7 +231,7 @@ class OperatorToolbox:
             options=SSHExecOptions(timeout_seconds=20.0, stdin_bytes=updated.encode("utf-8")),
         )
         badge = "✅ Approved" if write_res.returncode == 0 else "⚠️ Approved"
-        await self._telegram.edit_message(
+        await self._ui.edit_message(
             deps.chat_id,
             outcome.message_id,
             f"{outcome.prompt_html}\n\n<b>Status:</b> {badge} (edit exit {write_res.returncode})",
@@ -395,9 +342,7 @@ class OperatorToolbox:
         clamped_timeout = max(5.0, min(float(timeout_seconds), 120.0))
 
         target = f"{node_s} / lxc/{vmid_s}" if vmid_s else node_s
-        outcome = await self._telegram.request_approval(
-            deps, "Approve bash command?", target, cmd_str
-        )
+        outcome = await self._ui.request_approval(deps, "Approve bash command?", target, cmd_str)
         if not outcome.approved:
             return outcome.reason
 
@@ -408,7 +353,7 @@ class OperatorToolbox:
             options=SSHExecOptions(timeout_seconds=clamped_timeout, use_bash=True),
         )
         badge = "✅ Approved" if res.returncode == 0 else "⚠️ Approved"
-        await self._telegram.edit_message(
+        await self._ui.edit_message(
             deps.chat_id,
             outcome.message_id,
             f"{outcome.prompt_html}\n\n<b>Status:</b> {badge} (exit {res.returncode})",
@@ -440,7 +385,82 @@ class OperatorToolbox:
             arg_parts = [str(a)[:60] for a in args if str(a)]
             kw_parts = [f"{k}={str(v)[:50]}" for k, v in kwargs.items() if str(v)]
             args_str = ", ".join((arg_parts + kw_parts)[:3])
-            await self._telegram.report_tool(deps, f"{name}({args_str})")
+            await self._ui.report_tool(deps, f"{name}({args_str})")
             return await fn(*args, **kwargs)
 
         return _wrapper
+
+
+async def fetch_url(url: str, max_chars: int = 8000) -> str:
+    target = str(url).strip()
+    if not target.startswith(("http://", "https://")):
+        return "error: url must start with http:// or https://"
+    limit = max(500, min(int(max_chars), 12000))
+    try:
+        async with httpx.AsyncClient(
+            timeout=12.0,
+            follow_redirects=True,
+            headers={"User-Agent": "Mozilla/5.0 (compatible; highfleet-warden/0.1)"},
+        ) as client:
+            resp = await client.get(target)
+            resp.raise_for_status()
+            ctype = resp.headers.get("content-type", "").lower()
+            text = resp.text
+            if "html" in ctype:
+                text = re.sub(r"(?is)<(script|style|noscript).*?>.*?</\1>", " ", text)
+                text = re.sub(r"(?s)<[^>]+>", " ", text)
+                text = html.unescape(text)
+                text = text.replace("\r", "\n")
+                text = re.sub(r"[ \t]+", " ", text)
+                text = re.sub(r"\n\s*\n+", "\n\n", text)
+            return text.strip()[:limit] or "(empty response)"
+    except (httpx.HTTPError, ValueError) as exc:
+        return f"(fetch_url failed: {exc})"
+
+
+async def search_web(exa_mcp_url: str, query: str, max_results: int = 5) -> str:
+    q = str(query).strip()
+    if not q:
+        return "error: empty search query"
+    limit = max(1, min(int(max_results), 8))
+    try:
+        async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
+            resp = await client.post(
+                exa_mcp_url,
+                headers={
+                    "Accept": "application/json, text/event-stream",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "web_search_exa",
+                        "arguments": {"query": q, "numResults": limit},
+                    },
+                },
+            )
+            resp.raise_for_status()
+            body = resp.text
+
+        payloads: list[dict[str, Any]] = []
+        ctype = resp.headers.get("content-type", "").lower()
+        if "text/event-stream" in ctype or body.lstrip().startswith("event:"):
+            for line in body.splitlines():
+                if line.startswith("data: "):
+                    with contextlib.suppress(json.JSONDecodeError):
+                        payloads.append(json.loads(line[6:]))
+        else:
+            with contextlib.suppress(json.JSONDecodeError):
+                payloads.append(resp.json())
+
+        texts = [
+            str(item["text"])
+            for payload in payloads
+            for item in payload.get("result", {}).get("content", [])
+            if isinstance(item, dict) and item.get("type") == "text" and item.get("text")
+        ]
+        return ("\n\n".join(texts).strip() or "(no search results)")[:6000]
+    except (httpx.HTTPError, ValueError) as exc:
+        return f"(search_web failed: {exc})"
