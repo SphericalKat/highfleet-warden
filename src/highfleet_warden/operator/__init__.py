@@ -1,4 +1,4 @@
-"""Transport-agnostic SRE operator agent and Monty toolbox."""
+"""Transport-agnostic SRE operator agent and Monty sandbox tools."""
 
 from highfleet_warden.operator.models import (
     ApprovalDecision,

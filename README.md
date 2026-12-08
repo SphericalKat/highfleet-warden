@@ -16,10 +16,10 @@ Automated alert triage, deterministic self-healing, and an interactive Telegram 
 - `src/highfleet_warden/cli.py`: Uvicorn CLI entrypoint.
 - `src/highfleet_warden/config.py`: environment-driven `Settings` and safety allowlists.
 - `src/highfleet_warden/telemetry.py`: structured JSON logging, OpenTelemetry setup, and Prometheus metrics.
-- `src/highfleet_warden/infra/`: shared adapters (`ssh.py`, `observability.py`, `sandbox.py`).
+- `src/highfleet_warden/infra/`: shared adapters (`proxmox.py`, `ssh.py`, `observability.py`, `web.py`, `sandbox.py`).
 - `src/highfleet_warden/telegram_bot.py`: `python-telegram-bot` runtime for alert delivery, interactive chat, and inline approvals.
 - `src/highfleet_warden/triage/`: alert triage subsystem (`AlertTriager`, alert models and label parsing, investigation agent, Decisions API client, rate-limited auto-remediation, and alert HTML formatting).
-- `src/highfleet_warden/operator/`: transport-agnostic SRE operator (`Operator`, Monty toolbox, and web search/fetching).
+- `src/highfleet_warden/operator/`: transport-agnostic SRE operator (`Operator` and its Monty sandbox tools).
 
 ## Configuration
 
