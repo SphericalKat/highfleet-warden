@@ -122,7 +122,7 @@ class OperatorToolbox:
         vmid_s = str(vmid).strip()
         p = str(path).strip()
         if reason := self._cluster.target_error(node_s, vmid_s):
-            return reason
+            return f"blocked: {reason}"
         if not p:
             return "blocked: empty path"
 
@@ -156,7 +156,7 @@ class OperatorToolbox:
         p = str(path).strip()
         reason = self._cluster.target_error(node_s, vmid_s)
         if reason or not p or not target_text:
-            return reason or "blocked: path and target text are required"
+            return f"blocked: {reason or 'path and target text are required'}"
 
         read = await self._cluster.read_text(node_s, p, vmid_s)
         if read.status != "executed":
@@ -198,7 +198,7 @@ class OperatorToolbox:
         vmid_s = str(vmid).strip()
         cmd_str = str(command).strip()
         if reason := self._cluster.target_error(node_s, vmid_s):
-            return reason
+            return f"blocked: {reason}"
         if not cmd_str:
             return "blocked: empty command"
 

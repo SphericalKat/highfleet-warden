@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from highfleet_warden.infra.proxmox import ProxmoxCluster, RemoteResult
 from tests.fakes import FakeShell, make_settings
 
@@ -104,6 +106,39 @@ async def test_write_file_streams_content_and_blocks_a_bad_vmid() -> None:
     assert blocked.status == "blocked"
     assert "invalid vmid 'abc'" in blocked.reason
     assert len(shell.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda cluster, vmid: cluster.restart_lxc_service("node1", vmid, "caddy"),
+        lambda cluster, vmid: cluster.restart_lxc_docker_container("node1", vmid, "caddy"),
+        lambda cluster, vmid: cluster.power_guest("node1", vmid, "start"),
+        lambda cluster, vmid: cluster.start_onboot_guest("node1", vmid),
+    ],
+    ids=["restart_lxc_service", "restart_lxc_docker", "power_guest", "start_onboot_guest"],
+)
+@pytest.mark.parametrize("vmid", ["", "abc"])
+async def test_guest_actions_block_a_missing_or_non_numeric_vmid(call, vmid) -> None:
+    shell = FakeShell()
+    cluster = ProxmoxCluster(make_settings(), shell)
+
+    outcome = await call(cluster, vmid)
+
+    assert outcome.status == "blocked"
+    assert outcome.reason == f"invalid vmid '{vmid}'"
+    assert shell.calls == []
+
+
+async def test_read_text_returns_raw_unstripped_content() -> None:
+    shell = FakeShell()
+    shell.reply("cat /etc/caddy/Caddyfile", RemoteResult(0, "  leading\nvalue\n", ""))
+    cluster = ProxmoxCluster(make_settings(), shell)
+
+    outcome = await cluster.read_text("node1", "/etc/caddy/Caddyfile")
+
+    assert outcome.status == "executed"
+    assert outcome.stdout == "  leading\nvalue\n"
 
 
 async def test_run_shell_inside_an_lxc_wraps_in_pct_exec() -> None:

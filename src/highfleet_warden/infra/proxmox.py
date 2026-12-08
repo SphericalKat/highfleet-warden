@@ -66,13 +66,7 @@ class ProxmoxCluster:
 
     def target_error(self, node: str, vmid: str = "") -> str:
         """Return a block reason for an invalid node or VMID, else an empty string."""
-        node_s = str(node).strip()
-        vmid_s = str(vmid).strip()
-        if node_s not in self._settings.allowed_nodes:
-            return f"blocked: invalid node '{node_s}'"
-        if vmid_s and not _is_vmid(vmid_s):
-            return f"blocked: invalid vmid '{vmid_s}'"
-        return ""
+        return self._target_error(node, vmid)
 
     async def inspect_node(self, node: str, vmid: str = "", unit: str = "") -> str:
         """Return read-only node diagnostics as text, never raising."""
@@ -136,7 +130,7 @@ class ProxmoxCluster:
         node_s = str(node).strip()
         vmid_s = str(vmid).strip()
         if reason := self.target_error(node_s, vmid_s):
-            return reason
+            return f"blocked: {reason}"
         p = str(path).strip()
         if not p:
             return "error: empty path"
@@ -153,7 +147,7 @@ class ProxmoxCluster:
         node_s = str(node).strip()
         vmid_s = str(vmid).strip()
         if reason := self.target_error(node_s, vmid_s):
-            return reason
+            return f"blocked: {reason}"
         p = str(path).strip()
         if not p:
             return "error: empty path"
@@ -175,7 +169,7 @@ class ProxmoxCluster:
         node_s = str(node).strip()
         vmid_s = str(vmid).strip()
         if reason := self.target_error(node_s, vmid_s):
-            return reason
+            return f"blocked: {reason}"
         p = str(path).strip()
         if not p:
             return "error: empty path"
@@ -194,7 +188,7 @@ class ProxmoxCluster:
         node_s = str(node).strip()
         vmid_s = str(vmid).strip()
         if reason := self.target_error(node_s, vmid_s):
-            return reason
+            return f"blocked: {reason}"
         p = str(path).strip()
         pat = str(pattern).strip()
         if not p or not pat:
@@ -224,7 +218,7 @@ class ProxmoxCluster:
         node_s = str(node).strip()
         vmid_s = str(vmid).strip()
         clean_unit = normalize_unit_name(str(unit).strip())
-        if reason := self._unit_error(node_s, clean_unit, vmid_s):
+        if reason := self._unit_error(node_s, clean_unit, vmid_s, require_guest=True):
             return ActionOutcome(status="blocked", reason=reason)
         command = (
             f"pct exec {vmid_s} -- sh -c 'if command -v systemctl >/dev/null 2>&1; "
@@ -238,7 +232,7 @@ class ProxmoxCluster:
         """Restart one Docker container inside an LXC container."""
         node_s = str(node).strip()
         vmid_s = str(vmid).strip()
-        if reason := self.target_error(node_s, vmid_s):
+        if reason := self._target_error(node_s, vmid_s, require_guest=True):
             return ActionOutcome(status="blocked", reason=reason)
         if not re.fullmatch(r"[A-Za-z0-9_.-]+", container):
             return ActionOutcome(status="blocked", reason=f"invalid container '{container}'")
@@ -252,7 +246,7 @@ class ProxmoxCluster:
         """Start, stop, or reboot one LXC or QEMU guest."""
         node_s = str(node).strip()
         vmid_s = str(vmid).strip()
-        if reason := self.target_error(node_s, vmid_s):
+        if reason := self._target_error(node_s, vmid_s, require_guest=True):
             return ActionOutcome(status="blocked", reason=reason)
         if verb not in ("start", "stop", "reboot"):
             return ActionOutcome(status="blocked", reason=f"invalid verb '{verb}'")
@@ -264,7 +258,7 @@ class ProxmoxCluster:
         """Start a guest only when its config sets `onboot: 1` and it is stopped."""
         node_s = str(node).strip()
         vmid_s = str(vmid).strip()
-        if reason := self.target_error(node_s, vmid_s):
+        if reason := self._target_error(node_s, vmid_s, require_guest=True):
             return ActionOutcome(status="blocked", reason=reason)
         config = await self._shell.run(
             node_s,
@@ -316,7 +310,7 @@ class ProxmoxCluster:
             return ActionOutcome(status="blocked", reason=reason)
         p = str(path).strip()
         if not p:
-            return ActionOutcome(status="blocked", reason="blocked: empty path")
+            return ActionOutcome(status="blocked", reason="empty path")
         res = await self._shell.run(
             node_s, _wrap(vmid_s, f"cat {shlex.quote(p)}"), timeout_seconds=15.0
         )
@@ -356,7 +350,7 @@ class ProxmoxCluster:
             return ActionOutcome(status="blocked", reason=reason)
         p = str(path).strip()
         if not p:
-            return ActionOutcome(status="blocked", reason="blocked: empty path")
+            return ActionOutcome(status="blocked", reason="empty path")
         return await self._run(
             node_s,
             vmid_s,
@@ -375,17 +369,30 @@ class ProxmoxCluster:
             return ActionOutcome(status="blocked", reason=reason)
         cmd_str = str(command).strip()
         if not cmd_str:
-            return ActionOutcome(status="blocked", reason="blocked: empty command")
+            return ActionOutcome(status="blocked", reason="empty command")
         clamped = max(5.0, min(float(timeout_seconds), 120.0))
         return await self._run(node_s, vmid_s, cmd_str, clamped, use_bash=True)
 
-    def _unit_error(self, node: str, unit: str, vmid: str = "") -> str:
-        if reason := self.target_error(node, vmid):
+    def _unit_error(
+        self, node: str, unit: str, vmid: str = "", *, require_guest: bool = False
+    ) -> str:
+        if reason := self._target_error(node, vmid, require_guest=require_guest):
             return reason
         if not re.fullmatch(r"[A-Za-z0-9@._-]+", unit):
             return f"invalid unit name '{unit}'"
         if unit in BLOCKED_SYSTEMD_UNITS:
             return f"unit '{unit}' is protected from auto-restart"
+        return ""
+
+    def _target_error(self, node: str, vmid: str = "", *, require_guest: bool = False) -> str:
+        node_s = str(node).strip()
+        vmid_s = str(vmid).strip()
+        if node_s not in self._settings.allowed_nodes:
+            return f"invalid node '{node_s}'"
+        if require_guest and not vmid_s:
+            return "invalid vmid ''"
+        if vmid_s and not _is_vmid(vmid_s):
+            return f"invalid vmid '{vmid_s}'"
         return ""
 
     async def _run(
