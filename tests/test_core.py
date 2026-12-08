@@ -6,7 +6,8 @@ from fastapi.testclient import TestClient
 
 from highfleet_warden.app import create_app
 from highfleet_warden.config import Settings
-from highfleet_warden.operator import OperatorReply, format_operator_reply
+from highfleet_warden.operator import OperatorReply
+from highfleet_warden.telegram_bot import format_operator_reply
 from highfleet_warden.triage import (
     ActionRateLimiter,
     DecisionResult,

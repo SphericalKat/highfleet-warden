@@ -5,8 +5,11 @@ from __future__ import annotations
 import re
 import time
 from collections import deque
+from collections.abc import Awaitable, Callable
+from functools import partial
 
-from highfleet_warden.config import ALLOWED_ACTIONS, BLOCKED_SYSTEMD_UNITS, Settings
+from highfleet_warden.config import ALLOWED_ACTIONS, Settings
+from highfleet_warden.infra.proxmox import ActionOutcome, ProxmoxActions, normalize_unit_name
 from highfleet_warden.infra.ssh import SSHClient, SSHExecOptions
 from highfleet_warden.telemetry import MetricsRegistry
 from highfleet_warden.triage.models import (
@@ -52,6 +55,7 @@ class RemediationExecutor:
         self._settings = settings
         self._ssh = ssh
         self._metrics = metrics
+        self._actions = ProxmoxActions(settings, ssh)
         self.limiter = ActionRateLimiter(
             cooldown_seconds=settings.cooldown_seconds,
             max_actions_per_hour=settings.max_actions_per_hour,
@@ -102,87 +106,59 @@ class RemediationExecutor:
         alert: FiringAlert,
         report: InvestigationReport | None,
     ) -> RemediationResult:
-        unit = (report.target_unit if report and report.target_unit else alert.unit).strip()
+        unit = normalize_unit_name(
+            (report.target_unit if report and report.target_unit else alert.unit).strip()
+        )
         vmid = (report.target_vmid if report and report.target_vmid else alert.vmid).strip()
         container = (
             report.target_container if report and report.target_container else alert.container
         ).strip()
 
         result = RemediationResult(status="skipped", reason="unhandled action")
-        if action == "restart_systemd_unit":
-            result = await self._restart_systemd_unit(node, unit)
-        elif action == "restart_lxc_service":
-            result = await self._restart_lxc_service(node, vmid, unit)
-        elif action == "restart_lxc_docker_container":
-            if not vmid.isdigit() or not container or not re.fullmatch(r"[A-Za-z0-9_.-]+", container):
-                result = self._block(f"invalid vmid '{vmid}' or container '{container}'")
-            else:
-                result = await self._run_limited_command(
+        match action:
+            case "restart_systemd_unit":
+                result = await self._execute_limited(
                     node=node,
-                    action="restart_lxc_docker_container",
+                    action=action,
+                    target_key=unit,
+                    target_label=unit,
+                    call=partial(self._actions.restart_systemd_unit, node, unit),
+                )
+            case "restart_lxc_service":
+                result = await self._execute_limited(
+                    node=node,
+                    action=action,
+                    target_key=f"{vmid}:{unit}",
+                    target_label=f"lxc/{vmid}:{unit}",
+                    call=partial(self._actions.restart_lxc_service, node, vmid, unit),
+                )
+            case "restart_lxc_docker_container":
+                result = await self._execute_limited(
+                    node=node,
+                    action=action,
                     target_key=f"{vmid}:{container}",
                     target_label=f"lxc/{vmid}:{container}",
-                    remote_cmd=f"pct exec {vmid} -- docker restart {container}",
-                    timeout_seconds=30.0,
+                    call=partial(self._actions.restart_lxc_docker_container, node, vmid, container),
                 )
-        elif action == "start_guest":
-            result = await self._start_guest(node, vmid)
-        elif action == "restart_guest":
-            if not vmid.isdigit():
-                result = self._block(f"invalid vmid '{vmid}'")
-            else:
-                result = await self._run_limited_command(
+            case "start_guest":
+                result = await self._start_guest(node, vmid)
+            case "restart_guest":
+                result = await self._execute_limited(
                     node=node,
-                    action="restart_guest",
+                    action=action,
                     target_key=vmid,
                     target_label=vmid,
-                    remote_cmd=f"pct reboot {vmid} 2>/dev/null || qm reboot {vmid}",
-                    timeout_seconds=30.0,
+                    call=partial(self._actions.power_guest, node, vmid, "reboot"),
                 )
-        elif action == "clear_journal_vacuum":
-            result = await self._run_limited_command(
-                node=node,
-                action="clear_journal_vacuum",
-                target_key="journald",
-                target_label="journald",
-                remote_cmd="journalctl --vacuum-size=200M",
-                timeout_seconds=20.0,
-            )
+            case "clear_journal_vacuum":
+                result = await self._execute_limited(
+                    node=node,
+                    action=action,
+                    target_key="journald",
+                    target_label="journald",
+                    call=partial(self._actions.vacuum_journal, node),
+                )
         return result
-
-    async def _restart_systemd_unit(self, node: str, unit: str) -> RemediationResult:
-        clean_unit = unit[:-8] if unit.endswith(".service") else unit
-        if not clean_unit or not re.fullmatch(r"[A-Za-z0-9@._-]+", clean_unit):
-            return self._block(f"invalid unit name '{clean_unit}'")
-        if clean_unit in BLOCKED_SYSTEMD_UNITS:
-            return self._block(f"unit '{clean_unit}' is protected from auto-restart")
-        return await self._run_limited_command(
-            node=node,
-            action="restart_systemd_unit",
-            target_key=clean_unit,
-            target_label=clean_unit,
-            remote_cmd=f"systemctl restart {clean_unit}",
-            timeout_seconds=15.0,
-        )
-
-    async def _restart_lxc_service(self, node: str, vmid: str, unit: str) -> RemediationResult:
-        clean_unit = unit[:-8] if unit.endswith(".service") else unit
-        if not vmid.isdigit() or not clean_unit or not re.fullmatch(r"[A-Za-z0-9@._-]+", clean_unit):
-            return self._block(f"invalid vmid '{vmid}' or unit '{clean_unit}'")
-        if clean_unit in BLOCKED_SYSTEMD_UNITS:
-            return self._block(f"unit '{clean_unit}' is protected from auto-restart")
-        cmd = (
-            f"pct exec {vmid} -- sh -c 'if command -v systemctl >/dev/null 2>&1; "
-            f"then systemctl restart {clean_unit}; else rc-service {clean_unit} restart; fi'"
-        )
-        return await self._run_limited_command(
-            node=node,
-            action="restart_lxc_service",
-            target_key=f"{vmid}:{clean_unit}",
-            target_label=f"lxc/{vmid}:{clean_unit}",
-            remote_cmd=cmd,
-            timeout_seconds=20.0,
-        )
 
     async def _start_guest(self, node: str, vmid: str) -> RemediationResult:
         if not vmid.isdigit():
@@ -203,13 +179,12 @@ class RemediationExecutor:
         )
         if st_res.returncode != 0 or "stopped" not in st_res.stdout:
             return self._block(f"guest {vmid} is not stopped ({st_res.stdout})")
-        return await self._run_limited_command(
+        return await self._execute_limited(
             node=node,
             action="start_guest",
             target_key=vmid,
             target_label=vmid,
-            remote_cmd=f"pct start {vmid} 2>/dev/null || qm start {vmid}",
-            timeout_seconds=30.0,
+            call=partial(self._actions.power_guest, node, vmid, "start"),
         )
 
     async def _reload_caddy(self) -> RemediationResult:
@@ -218,46 +193,46 @@ class RemediationExecutor:
         if not node or not vmid.isdigit() or node not in self._settings.allowed_nodes:
             return self._block("CADDY_NODE and CADDY_VMID are not configured")
         target = f"{vmid}-caddy"
-        return await self._run_limited_command(
+        return await self._execute_limited(
             node=node,
             action="reload_caddy",
             target_key=target,
             target_label=target,
-            remote_cmd=f"pct exec {vmid} -- systemctl reload caddy",
-            timeout_seconds=15.0,
+            call=self._actions.reload_caddy,
         )
 
-    async def _run_limited_command(
+    async def _execute_limited(
         self,
         *,
         node: str,
         action: str,
         target_key: str,
         target_label: str,
-        remote_cmd: str,
-        timeout_seconds: float,
+        call: Callable[[], Awaitable[ActionOutcome]],
     ) -> RemediationResult:
         if reason := self.limiter.check(node, action, target_key):
             return self._block(reason)
-        res = await self._ssh.run(node, remote_cmd, SSHExecOptions(timeout_seconds=timeout_seconds))
+        outcome = await call()
+        if outcome.status == "blocked":
+            return self._block(outcome.reason)
         self.limiter.record(node, action, target_key)
-        if res.returncode == 0:
+        if outcome.status == "executed":
             self._metrics.inc("auto_actions_executed_total")
             return RemediationResult(
                 status="executed",
                 action=action,
                 node=node,
                 target=target_label,
-                returncode=0,
-                stdout=res.stdout,
+                returncode=outcome.returncode,
+                stdout=outcome.stdout,
             )
         return RemediationResult(
             status="failed",
             action=action,
             node=node,
             target=target_label,
-            returncode=res.returncode,
-            error=res.stderr or res.stdout,
+            returncode=outcome.returncode,
+            error=outcome.stderr or outcome.stdout,
         )
 
     def _block(self, reason: str) -> RemediationResult:
