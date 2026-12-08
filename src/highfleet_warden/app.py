@@ -43,8 +43,9 @@ async def lifespan(app_: FastAPI) -> AsyncGenerator[None, None]:
             settings=settings,
             metrics=metrics,
             cluster=cluster,
-            notify=telegram.send_alert,
+            model=model,
             http_client=http_client,
+            notify=telegram.send_alert,
         )
         app_.state.triager = triager
         async with telegram.running():
