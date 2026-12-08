@@ -232,6 +232,7 @@ class TelegramCallbackQuery(BaseModel):
     id: str = ""
     from_user: TelegramUser = Field(default_factory=TelegramUser, alias="from")
     data: str = ""
+    message: TelegramMessage | None = None
 
     model_config = {"populate_by_name": True}
 
@@ -246,7 +247,7 @@ class TelegramUpdate(BaseModel):
 
 @dataclass
 class InvestigationDeps:
-    alert_info: dict[str, str]
+    alert: FiringAlert
     collected_evidence: list[str]
 
 

@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import json
 from typing import Any
 
 import httpx
 
 from highfleet_warden.config import Settings
-from highfleet_warden.models import InvestigationReport
+from highfleet_warden.models import DecisionResult, FiringAlert, InvestigationReport
 from highfleet_warden.telemetry import MetricsRegistry
 
 
@@ -21,16 +20,16 @@ class DecisionClient:
 
     async def evaluate(
         self,
-        alert_info: dict[str, str],
+        alert: FiringAlert,
         report: InvestigationReport | None,
         evidence: list[str],
-    ) -> tuple[dict[str, Any] | None, str | None]:
+    ) -> tuple[DecisionResult | None, str | None]:
         if not self._settings.ai_gateway_api_key:
             return None, "AI_GATEWAY_API_KEY not configured"
 
         self._metrics.inc("decision_calls_total")
 
-        state_sections = [f"Alert: {json.dumps(alert_info)}"]
+        state_sections = [f"Alert: {alert.model_dump_json()}"]
         if report is not None:
             state_sections.append(f"InvestigationReport: {report.model_dump_json()}")
         if evidence:
@@ -125,14 +124,16 @@ class DecisionClient:
             if action_prob == 0.0 and action_conf > 0.0:
                 action_prob = action_conf
 
-            return {
-                "model": data.get("model", self._settings.decision_model),
-                "action": chosen_action,
-                "action_probability": round(action_prob, 4),
-                "action_confidence": round(action_conf, 4),
-                "is_safe_probability": round(safe_prob, 4),
-                "usage": data.get("usage", {}),
-            }, None
-        except Exception as exc:
+            return (
+                DecisionResult(
+                    model=str(data.get("model", self._settings.decision_model)),
+                    action=chosen_action,
+                    action_probability=round(action_prob, 4),
+                    action_confidence=round(action_conf, 4),
+                    is_safe_probability=round(safe_prob, 4),
+                ),
+                None,
+            )
+        except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
             self._metrics.inc("decision_errors_total")
             return None, str(exc)

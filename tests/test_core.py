@@ -7,7 +7,13 @@ from fastapi.testclient import TestClient
 from highfleet_warden.app import create_app
 from highfleet_warden.config import Settings
 from highfleet_warden.formatting import format_alert_message, format_operator_reply
-from highfleet_warden.models import InvestigationReport, OperatorReply
+from highfleet_warden.models import (
+    DecisionResult,
+    FiringAlert,
+    InvestigationReport,
+    OperatorReply,
+    RemediationResult,
+)
 from highfleet_warden.remediation import ActionRateLimiter
 from highfleet_warden.ssh import resolve_node, resolve_unit, resolve_vmid
 
@@ -62,12 +68,22 @@ def test_formatters_escape_html() -> None:
         next_step="Restart caddy.",
     )
     msg = format_alert_message(
-        alert_info={"alertname": "SystemdUnitFailed", "severity": "warning", "node": "node1", "unit": "caddy", "vmid": "", "instance": ""},
+        alert=FiringAlert(
+            alertname="SystemdUnitFailed",
+            severity="warning",
+            node="node1",
+            unit="caddy",
+        ),
         report=report,
         agent_error=None,
-        decision={"action": "restart_systemd_unit", "action_probability": 0.95},
+        decision=DecisionResult(action="restart_systemd_unit", action_probability=0.95),
         decision_error=None,
-        action_result={"status": "executed", "action": "restart_systemd_unit", "node": "node1", "target": "caddy"},
+        action_result=RemediationResult(
+            status="executed",
+            action="restart_systemd_unit",
+            node="node1",
+            target="caddy",
+        ),
     )
     assert "&lt;caddy&gt;" in msg
     assert "Auto-fixed" in msg

@@ -8,64 +8,70 @@ import re
 import httpx
 
 from highfleet_warden.config import Settings
+from highfleet_warden.models import SSHExecOptions
 from highfleet_warden.ssh import SSHClient
 
 
-class ObservabilityClient:
-    """Queries VictoriaMetrics, VictoriaLogs, and Proxmox hosts for live diagnostics."""
+async def query_logs(vl_url: str, logsql: str, limit: int = 20) -> str:
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            resp = await client.post(
+                f"{vl_url}/select/logsql/query",
+                data={"query": logsql, "limit": str(min(max(int(limit), 1), 50))},
+            )
+            resp.raise_for_status()
+            lines: list[str] = []
+            for raw_line in resp.text.splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                    ts = obj.get("_time", "")
+                    msg = obj.get("_msg", line)
+                    unit = obj.get("unit", obj.get("job", ""))
+                    lines.append(f"{ts} [{unit}] {msg}")
+                except json.JSONDecodeError:
+                    lines.append(line)
+            return "\n".join(lines[-limit:]) if lines else "(no matching logs)"
+    except (httpx.HTTPError, ValueError) as exc:
+        return f"(VictoriaLogs query failed: {exc})"
+
+
+async def query_metrics(vm_url: str, promql: str) -> str:
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            resp = await client.get(
+                f"{vm_url}/api/v1/query",
+                params={"query": promql},
+            )
+            resp.raise_for_status()
+            data = resp.json().get("data", {}).get("result", [])
+            if not data:
+                return "(no series returned)"
+            out = []
+            for item in data[:15]:
+                metric = item.get("metric", {})
+                val = item.get("value", [None, ""])[1]
+                out.append(f"{metric} = {val}")
+            return "\n".join(out)
+    except (httpx.HTTPError, ValueError) as exc:
+        return f"(VictoriaMetrics query failed: {exc})"
+
+
+class ProxmoxInspector:
+    """Runs read-only SSH diagnostics against allowlisted Proxmox nodes."""
 
     def __init__(self, settings: Settings, ssh: SSHClient) -> None:
         self._settings = settings
         self._ssh = ssh
 
-    async def query_logs(self, logsql: str, limit: int = 20) -> str:
-        try:
-            async with httpx.AsyncClient(timeout=8.0) as client:
-                resp = await client.post(
-                    f"{self._settings.vl_url}/select/logsql/query",
-                    data={"query": logsql, "limit": str(min(max(int(limit), 1), 50))},
-                )
-                resp.raise_for_status()
-                lines: list[str] = []
-                for raw_line in resp.text.splitlines():
-                    raw_line = raw_line.strip()
-                    if not raw_line:
-                        continue
-                    try:
-                        obj = json.loads(raw_line)
-                        ts = obj.get("_time", "")
-                        msg = obj.get("_msg", raw_line)
-                        unit = obj.get("unit", obj.get("job", ""))
-                        lines.append(f"{ts} [{unit}] {msg}")
-                    except json.JSONDecodeError:
-                        lines.append(raw_line)
-                return "\n".join(lines[-limit:]) if lines else "(no matching logs)"
-        except Exception as exc:
-            return f"(VictoriaLogs query failed: {exc})"
-
-    async def query_metrics(self, promql: str) -> str:
-        try:
-            async with httpx.AsyncClient(timeout=8.0) as client:
-                resp = await client.get(
-                    f"{self._settings.vm_url}/api/v1/query",
-                    params={"query": promql},
-                )
-                resp.raise_for_status()
-                data = resp.json().get("data", {}).get("result", [])
-                if not data:
-                    return "(no series returned)"
-                out = []
-                for item in data[:15]:
-                    metric = item.get("metric", {})
-                    val = item.get("value", [None, ""])[1]
-                    out.append(f"{metric} = {val}")
-                return "\n".join(out)
-        except Exception as exc:
-            return f"(VictoriaMetrics query failed: {exc})"
-
     async def inspect_node(self, node: str, vmid: str = "", unit: str = "") -> str:
         if node not in self._settings.allowed_nodes:
-            return f"(node '{node}' is not in allowed cluster nodes {sorted(self._settings.allowed_nodes)})"
+            return (
+                f"(node '{node}' is not in allowed cluster nodes "
+                f"{sorted(self._settings.allowed_nodes)})"
+            )
         parts = [
             "echo '--- uptime ---'; uptime",
             "echo '--- df / ---'; df -h /",
@@ -93,15 +99,17 @@ class ObservabilityClient:
             parts.append(
                 f"echo '--- inside lxc {vmid_s} docker ---'; pct exec {vmid_s} -- docker ps -a --format '{{{{.Names}}}}|{{{{.State}}}}|{{{{.Status}}}}' 2>/dev/null || true"
             )
-        rc, out, err = await self._ssh.run(node, "; ".join(parts), timeout=10.0)
-        if rc != 0 and not out:
-            return f"(SSH failed rc={rc}: {err})"
-        return out[:2500]
+        res = await self._ssh.run(node, "; ".join(parts), SSHExecOptions(timeout_seconds=10.0))
+        if res.returncode != 0 and not res.stdout:
+            return f"(SSH failed rc={res.returncode}: {res.stderr})"
+        return res.stdout[:2500]
 
     async def list_guests(self, node: str) -> str:
         if node not in self._settings.allowed_nodes:
             return f"invalid node: {node}"
-        rc, out, err = await self._ssh.run(
-            node, "echo '--- LXCs ---'; pct list; echo '--- VMs ---'; qm list", timeout=10.0
+        res = await self._ssh.run(
+            node,
+            "echo '--- LXCs ---'; pct list; echo '--- VMs ---'; qm list",
+            SSHExecOptions(timeout_seconds=10.0),
         )
-        return out if rc == 0 else f"error (rc={rc}): {err}"
+        return res.stdout if res.returncode == 0 else f"error (rc={res.returncode}): {res.stderr}"
