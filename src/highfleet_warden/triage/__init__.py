@@ -1,5 +1,6 @@
 """Alert triage subsystem: webhook intake, investigation, decision gating, remediation, and alerting."""
 
+from highfleet_warden.schemas import WebhookAlert, WebhookPayload, WebhookResponse
 from highfleet_warden.triage.models import (
     AlertFingerprint,
     AlertTriageRecord,
@@ -7,12 +8,9 @@ from highfleet_warden.triage.models import (
     FiringAlert,
     InvestigationReport,
     RemediationResult,
-    WebhookAlert,
-    WebhookPayload,
-    WebhookResponse,
 )
 from highfleet_warden.triage.remediation import ActionRateLimiter
-from highfleet_warden.triage.triager import AlertTriager, format_alert_message
+from highfleet_warden.triage.triager import AlertTriager
 
 __all__ = [
     "ActionRateLimiter",
@@ -26,5 +24,4 @@ __all__ = [
     "WebhookAlert",
     "WebhookPayload",
     "WebhookResponse",
-    "format_alert_message",
 ]

@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+import httpx
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.models.openai import OpenAIChatModel
-from pydantic_ai.providers.openai import OpenAIProvider
 
 from highfleet_warden.config import Settings
+from highfleet_warden.infra.llm import build_chat_model
 from highfleet_warden.infra.observability import ProxmoxInspector, query_logs, query_metrics
 from highfleet_warden.infra.sandbox import run_monty_script
 from highfleet_warden.telemetry import MetricsRegistry
@@ -17,15 +17,11 @@ def build_investigation_agent(
     settings: Settings,
     inspector: ProxmoxInspector,
     metrics: MetricsRegistry,
+    http_client: httpx.AsyncClient | None = None,
 ) -> Agent[InvestigationDeps, InvestigationReport]:
-    provider = OpenAIProvider(
-        base_url=settings.litellm_url,
-        api_key=settings.litellm_api_key or "not-set",
-    )
-    model = OpenAIChatModel(settings.warden_model, provider=provider)
     nodes_desc = ", ".join(sorted(settings.allowed_nodes)) or "configured Proxmox nodes"
     agent: Agent[InvestigationDeps, InvestigationReport] = Agent(
-        model=model,
+        model=build_chat_model(settings),
         deps_type=InvestigationDeps,
         output_type=InvestigationReport,
         system_prompt=(
@@ -58,12 +54,12 @@ def build_investigation_agent(
         metrics.inc("agent_tool_calls_total")
 
         async def _ext_logs(query: str, limit: int = 20) -> str:
-            res = await query_logs(settings.vl_url, query, limit=limit)
+            res = await query_logs(settings.vl_url, query, limit=limit, client=http_client)
             ctx.deps.collected_evidence.append(f"VictoriaLogs({query}):\n{res[:1200]}")
             return res
 
         async def _ext_metrics(promql: str) -> str:
-            res = await query_metrics(settings.vm_url, promql)
+            res = await query_metrics(settings.vm_url, promql, client=http_client)
             ctx.deps.collected_evidence.append(f"VictoriaMetrics({promql}):\n{res[:800]}")
             return res
 

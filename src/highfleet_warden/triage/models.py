@@ -2,13 +2,10 @@
 
 from __future__ import annotations
 
-import re
-from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Literal
 
 from pydantic import BaseModel, Field
-
-from highfleet_warden.config import Settings
 
 
 @dataclass(frozen=True)
@@ -20,27 +17,6 @@ class AlertFingerprint:
     instance: str
     vmid: str
     unit: str
-
-
-class WebhookAlert(BaseModel):
-    """Single alert item parsed from an Alertmanager webhook payload."""
-
-    status: str = "firing"
-    labels: dict[str, str] = Field(default_factory=dict)
-    annotations: dict[str, str] = Field(default_factory=dict)
-
-
-class WebhookPayload(BaseModel):
-    """Alertmanager webhook request body."""
-
-    alerts: list[WebhookAlert] = Field(default_factory=list)
-
-
-class WebhookResponse(BaseModel):
-    """Summary returned by POST /webhook."""
-
-    accepted: int
-    deduplicated: int
 
 
 class FiringAlert(BaseModel):
@@ -65,58 +41,6 @@ class FiringAlert(BaseModel):
             vmid=self.vmid,
             unit=self.unit,
         )
-
-    @classmethod
-    def from_webhook(cls, raw: WebhookAlert, settings: Settings) -> FiringAlert:
-        labels = raw.labels
-        annotations = raw.annotations
-        return cls(
-            alertname=labels.get("alertname", "UnknownAlert"),
-            severity=labels.get("severity", "warning"),
-            instance=labels.get("instance", ""),
-            node=resolve_node(labels, settings),
-            vmid=resolve_vmid(labels),
-            unit=resolve_unit(labels),
-            container=labels.get("container", "").strip(),
-            summary=annotations.get("summary", ""),
-            description=annotations.get("description", ""),
-        )
-
-
-def resolve_node(labels: Mapping[str, str], settings: Settings) -> str:
-    for key in ("node", "host"):
-        val = str(labels.get(key, "")).strip()
-        if val in settings.pve_nodes:
-            return val
-    instance = str(labels.get("instance", "")).strip()
-    if instance:
-        host_part = instance.split(":")[0]
-        if host_part in settings.pve_nodes:
-            return host_part
-        if host_part in settings.ip_to_node:
-            return settings.ip_to_node[host_part]
-    return ""
-
-
-def resolve_vmid(labels: Mapping[str, str]) -> str:
-    for key in ("vmid", "id"):
-        val = str(labels.get(key, "")).strip()
-        if val.isdigit():
-            return val
-        match = re.match(r"^(?:lxc|qemu)/(\d+)$", val)
-        if match:
-            return match.group(1)
-    return ""
-
-
-def resolve_unit(labels: Mapping[str, str]) -> str:
-    for key in ("unit", "name", "service"):
-        val = str(labels.get(key, "")).strip()
-        if val.endswith(".service"):
-            return val[:-8]
-        if key == "unit" and val:
-            return val
-    return ""
 
 
 class InvestigationReport(BaseModel):
@@ -168,7 +92,7 @@ class DecisionResult(BaseModel):
 class RemediationResult(BaseModel):
     """Outcome of attempting an allowlisted auto-remediation action."""
 
-    status: str
+    status: Literal["executed", "blocked", "failed", "skipped", "manual_required"]
     reason: str = ""
     action: str = ""
     node: str = ""
@@ -188,8 +112,8 @@ class AlertTriageRecord(BaseModel):
     decision: DecisionResult | None
     decision_error: str | None
     action: RemediationResult
-    telegram_sent: bool
-    telegram_error: str | None
+    notified: bool
+    notify_error: str | None
 
 
 @dataclass

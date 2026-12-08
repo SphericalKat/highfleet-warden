@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 import time
 from collections import deque
@@ -28,24 +29,50 @@ class ActionRateLimiter:
         self._max_actions_per_hour = max_actions_per_hour
         self._last_action_ts: dict[tuple[str, str, str], float] = {}
         self._recent_timestamps: deque[float] = deque()
+        self._lock = asyncio.Lock()
 
-    def check(self, node: str, action: str, target_key: str) -> str | None:
-        now = time.monotonic()
-        cutoff = now - 3600.0
-        while self._recent_timestamps and self._recent_timestamps[0] < cutoff:
-            self._recent_timestamps.popleft()
-        if len(self._recent_timestamps) >= self._max_actions_per_hour:
-            return f"hourly cap reached ({self._max_actions_per_hour} actions/hour)"
-        last = self._last_action_ts.get((node, action, target_key))
-        if last is not None and (now - last) < self._cooldown_seconds:
-            remaining = int(self._cooldown_seconds - (now - last))
-            return f"cooldown active ({remaining}s remaining)"
-        return None
+    async def reserve(
+        self, node: str, action: str, target_key: str
+    ) -> tuple[str | None, float | None]:
+        """Atomically reserve an action slot before any awaited work runs.
 
-    def record(self, node: str, action: str, target_key: str) -> None:
-        now = time.monotonic()
-        self._last_action_ts[(node, action, target_key)] = now
-        self._recent_timestamps.append(now)
+        Returns `(block_reason, previous_timestamp)`. A non-`None` reason means the
+        slot was refused. Otherwise the caller owns the slot and must call `release`
+        with `previous_timestamp` to roll it back if the action never executes.
+        """
+        async with self._lock:
+            now = time.monotonic()
+            cooldown_cutoff = now - self._cooldown_seconds
+            for key, ts in list(self._last_action_ts.items()):
+                if ts <= cooldown_cutoff:
+                    del self._last_action_ts[key]
+            hourly_cutoff = now - 3600.0
+            while self._recent_timestamps and self._recent_timestamps[0] < hourly_cutoff:
+                self._recent_timestamps.popleft()
+            if len(self._recent_timestamps) >= self._max_actions_per_hour:
+                return f"hourly cap reached ({self._max_actions_per_hour} actions/hour)", None
+            key = (node, action, target_key)
+            previous_ts = self._last_action_ts.get(key)
+            if previous_ts is not None and (now - previous_ts) < self._cooldown_seconds:
+                remaining = int(self._cooldown_seconds - (now - previous_ts))
+                return f"cooldown active ({remaining}s remaining)", None
+            self._last_action_ts[key] = now
+            self._recent_timestamps.append(now)
+            return None, previous_ts
+
+    async def release(
+        self, node: str, action: str, target_key: str, previous_ts: float | None
+    ) -> None:
+        """Roll back a reservation that never produced an executed action."""
+        async with self._lock:
+            key = (node, action, target_key)
+            reserved_ts = self._last_action_ts.get(key)
+            if reserved_ts is not None and reserved_ts in self._recent_timestamps:
+                self._recent_timestamps.remove(reserved_ts)
+            if previous_ts is None:
+                self._last_action_ts.pop(key, None)
+            else:
+                self._last_action_ts[key] = previous_ts
 
 
 class RemediationExecutor:
@@ -163,8 +190,6 @@ class RemediationExecutor:
     async def _start_guest(self, node: str, vmid: str) -> RemediationResult:
         if not vmid.isdigit():
             return self._block(f"invalid vmid '{vmid}'")
-        if reason := self.limiter.check(node, "start_guest", vmid):
-            return self._block(reason)
         cfg_res = await self._ssh.run(
             node,
             f"pct config {vmid} 2>/dev/null || qm config {vmid} 2>/dev/null",
@@ -210,12 +235,13 @@ class RemediationExecutor:
         target_label: str,
         call: Callable[[], Awaitable[ActionOutcome]],
     ) -> RemediationResult:
-        if reason := self.limiter.check(node, action, target_key):
-            return self._block(reason)
+        block_reason, previous_ts = await self.limiter.reserve(node, action, target_key)
+        if block_reason is not None:
+            return self._block(block_reason)
         outcome = await call()
         if outcome.status == "blocked":
+            await self.limiter.release(node, action, target_key, previous_ts)
             return self._block(outcome.reason)
-        self.limiter.record(node, action, target_key)
         if outcome.status == "executed":
             self._metrics.inc("auto_actions_executed_total")
             return RemediationResult(
