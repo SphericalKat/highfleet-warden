@@ -80,7 +80,26 @@ async def test_write_file_asks_for_approval_and_writes_nothing_when_denied(
     await operator.run("write the motd", approve=deny)
 
     assert prompts == [("Approve write_file?", "node1")]
-    assert not any("mktemp" in call.command for call in shell.calls)
+    assert all(call.stdin is None for call in shell.calls)
+
+
+async def test_approved_edit_file_writes_updated_content(
+    http_client: httpx.AsyncClient,
+) -> None:
+    shell = FakeShell()
+    shell.reply("cat /etc/motd", RemoteResult(0, "hello\nworld\n", ""))
+    operator = _operator(
+        "print(await edit_file('node1', '/etc/motd', target='world', replacement='there'))",
+        shell,
+        http_client,
+    )
+
+    async def approve(title: str, target: str, preview: str) -> ApprovalDecision:
+        return ApprovalDecision(approved=True)
+
+    await operator.run("edit the motd", approve=approve)
+
+    assert shell.calls[-1].stdin == b"hello\nthere\n"
 
 
 async def test_approved_run_bash_executes_on_the_requested_node(

@@ -192,14 +192,14 @@ class Operator:
         deps: _OperatorDeps,
         node: str,
         path: str,
-        target_text: str,
+        target: str,
         replacement: str,
         vmid: str = "",
     ) -> str:
         node_s = str(node).strip()
         vmid_s = str(vmid).strip()
         p = str(path).strip()
-        if not p or not target_text:
+        if not p or not target:
             return "blocked: path and target text are required"
 
         read = await self._cluster.read_text(node_s, p, vmid_s)
@@ -209,10 +209,10 @@ class Operator:
                 if read.status == "blocked"
                 else f"error reading {p} (rc={read.returncode}): {read.stderr.strip()}"
             )
-        if target_text not in read.stdout:
+        if target not in read.stdout:
             return f"error: target text not found in {p}"
 
-        updated = read.stdout.replace(target_text, replacement)
+        updated = read.stdout.replace(target, replacement)
         diff_lines = list(
             difflib.unified_diff(
                 read.stdout.splitlines(keepends=True),
