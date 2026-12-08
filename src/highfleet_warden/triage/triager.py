@@ -82,7 +82,7 @@ class AlertTriager:
             cooldown_seconds=settings.cooldown_seconds,
             max_actions_per_hour=settings.max_actions_per_hour,
         )
-        self._build_investigation_agent(model)
+        self._agent = self._build_investigation_agent(model)
         self._last_alert_ts: dict[AlertFingerprint, float] = {}
         self._tasks: set[asyncio.Task[AlertTriageRecord]] = set()
         self._semaphore = asyncio.Semaphore(8)
@@ -144,7 +144,9 @@ class AlertTriager:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
-    def _build_investigation_agent(self, model: Model) -> None:
+    def _build_investigation_agent(
+        self, model: Model
+    ) -> Agent[_InvestigationDeps, InvestigationReport]:
         """Build the read-only investigation agent around the injected chat model."""
         nodes_desc = ", ".join(sorted(self._settings.allowed_nodes)) or "configured Proxmox nodes"
         agent: Agent[_InvestigationDeps, InvestigationReport] = Agent(
@@ -164,46 +166,47 @@ class AlertTriager:
             ),
         )
 
-        @agent.tool
-        async def run_code(ctx: RunContext[_InvestigationDeps], code: str) -> str:
-            """Execute a read-only Python investigation script in the Pydantic Monty sandbox.
+        agent.tool(name="run_code")(self._run_code)
+        return agent
 
-            Available async external functions (no imports needed for these):
-            - await inspect_proxmox_node(node: str, vmid: str = "", unit: str = "") -> str
-            - await query_victorialogs(query: str, limit: int = 20) -> str
-            - await query_victoriametrics(promql: str) -> str
+    async def _run_code(self, ctx: RunContext[_InvestigationDeps], code: str) -> str:
+        """Execute a read-only Python investigation script in the Pydantic Monty sandbox.
 
-            Use `import asyncio` and `await asyncio.gather(...)` to run multiple checks in one turn.
-            The last expression in `code` is returned as the tool result.
-            """
-            self._metrics.inc("agent_tool_calls_total")
+        Available async external functions (no imports needed for these):
+        - await inspect_proxmox_node(node: str, vmid: str = "", unit: str = "") -> str
+        - await query_victorialogs(query: str, limit: int = 20) -> str
+        - await query_victoriametrics(promql: str) -> str
 
-            async def _ext_logs(query: str, limit: int = 20) -> str:
-                res = await query_logs(self._http_client, self._settings.vl_url, query, limit=limit)
-                ctx.deps.evidence.append(f"VictoriaLogs({query}):\n{res[:1200]}")
-                return res
+        Use `import asyncio` and `await asyncio.gather(...)` to run multiple checks in one turn.
+        The last expression in `code` is returned as the tool result.
+        """
+        self._metrics.inc("agent_tool_calls_total")
+        inspect = self._cluster.inspect_node
 
-            async def _ext_metrics(promql: str) -> str:
-                res = await query_metrics(self._http_client, self._settings.vm_url, promql)
-                ctx.deps.evidence.append(f"VictoriaMetrics({promql}):\n{res[:800]}")
-                return res
+        async def _ext_logs(query: str, limit: int = 20) -> str:
+            res = await query_logs(self._http_client, self._settings.vl_url, query, limit=limit)
+            ctx.deps.evidence.append(f"VictoriaLogs({query}):\n{res[:1200]}")
+            return res
 
-            async def _ext_inspect(node: str, vmid: str = "", unit: str = "") -> str:
-                res = await self._cluster.inspect_node(node=node, vmid=vmid, unit=unit)
-                ctx.deps.evidence.append(f"SSH({node}):\n{res[:1200]}")
-                return res
+        async def _ext_metrics(promql: str) -> str:
+            res = await query_metrics(self._http_client, self._settings.vm_url, promql)
+            ctx.deps.evidence.append(f"VictoriaMetrics({promql}):\n{res[:800]}")
+            return res
 
-            return await run_monty_script(
-                code,
-                inputs={"alert": ctx.deps.alert.model_dump()},
-                external_lookup={
-                    "query_victorialogs": _ext_logs,
-                    "query_victoriametrics": _ext_metrics,
-                    "inspect_proxmox_node": _ext_inspect,
-                },
-            )
+        async def _ext_inspect(node: str, vmid: str = "", unit: str = "") -> str:
+            res = await inspect(node=node, vmid=vmid, unit=unit)
+            ctx.deps.evidence.append(f"SSH({node}):\n{res[:1200]}")
+            return res
 
-        self._agent = agent
+        return await run_monty_script(
+            code,
+            inputs={"alert": ctx.deps.alert.model_dump()},
+            external_lookup={
+                "query_victorialogs": _ext_logs,
+                "query_victoriametrics": _ext_metrics,
+                "inspect_proxmox_node": _ext_inspect,
+            },
+        )
 
     async def _investigate(self, alert: FiringAlert) -> _Investigation:
         """Run the investigation agent and return its report with the evidence it gathered."""

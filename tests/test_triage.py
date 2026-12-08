@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 
 import httpx
 from pydantic_ai.models import Model
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.test import TestModel
 
-from highfleet_warden.config import Settings
+from highfleet_warden.config import ALLOWED_ACTIONS, Settings
 from highfleet_warden.infra.proxmox import ProxmoxCluster
 from highfleet_warden.schemas import WebhookAlert, WebhookPayload
 from highfleet_warden.telemetry import MetricsRegistry
@@ -33,9 +34,18 @@ class _Notifier:
 
 
 def _decision_handler(
-    action: str, *, safe: float = 0.95, probability: float = 0.95
+    action: str,
+    *,
+    safe: float = 0.95,
+    probability: float = 0.95,
+    choices_seen: list[list[str]] | None = None,
 ) -> httpx.MockTransport:
     def handler(request: httpx.Request) -> httpx.Response:
+        if choices_seen is not None:
+            body = json.loads(request.content)
+            choices_seen.append(
+                [choice["value"] for choice in body["questions"][1]["choices"]]
+            )
         return httpx.Response(
             200,
             request=request,
@@ -118,7 +128,10 @@ async def test_handle_webhook_accepts_firing_skips_resolved_and_dedupes() -> Non
 
 
 async def test_triage_alert_executes_allowlisted_action_and_notifies() -> None:
-    async with _triager() as (triager, shell, notifier):
+    choices_seen: list[list[str]] = []
+    async with _triager(
+        transport=_decision_handler("restart_systemd_unit", choices_seen=choices_seen)
+    ) as (triager, shell, notifier):
         record = await triager.triage_alert(
             FiringAlert(
                 alertname="CaddyDown",
@@ -128,6 +141,7 @@ async def test_triage_alert_executes_allowlisted_action_and_notifies() -> None:
             )
         )
 
+    assert choices_seen == [[*ALLOWED_ACTIONS, "none"]]
     assert record.action.status == "executed"
     assert (record.action.node, record.action.target) == ("node1", "caddy")
     assert any(
@@ -206,6 +220,42 @@ async def test_second_identical_action_is_blocked_by_cooldown() -> None:
     ]
     assert len(restart_calls) == 1
     assert [summary.outcome for summary in notifier.summaries] == ["executed", "blocked"]
+
+
+async def test_hourly_cap_blocks_second_distinct_action() -> None:
+    settings = make_settings(ai_gateway_api_key="test-key", max_actions_per_hour=1)
+    async with _triager(settings=settings) as (triager, _shell, notifier):
+        first = await triager.triage_alert(
+            FiringAlert(alertname="CaddyDown", node="node1", unit="caddy")
+        )
+        second = await triager.triage_alert(
+            FiringAlert(alertname="NginxDown", node="node2", unit="nginx")
+        )
+
+    assert first.action.status == "executed"
+    assert second.action.status == "blocked"
+    assert "hourly cap" in second.action.reason
+    assert [summary.outcome for summary in notifier.summaries] == ["executed", "blocked"]
+
+
+async def test_report_target_overrides_alert_labels() -> None:
+    report = InvestigationReport(
+        headline="Nginx needs a restart.",
+        target_node="node2",
+        target_unit="nginx",
+    )
+    model = TestModel(call_tools=[], custom_output_args=report)
+    async with _triager(model=model) as (triager, shell, notifier):
+        record = await triager.triage_alert(
+            FiringAlert(alertname="CaddyDown", node="node1", unit="caddy")
+        )
+
+    assert (record.action.node, record.action.target) == ("node2", "nginx")
+    assert any(
+        call.node == "node2" and "systemctl restart nginx" in call.command
+        for call in shell.calls
+    )
+    assert notifier.summaries[-1].outcome == "executed"
 
 
 async def test_webhook_resolves_node_from_instance_ip() -> None:
