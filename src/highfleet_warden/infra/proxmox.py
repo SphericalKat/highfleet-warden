@@ -64,9 +64,20 @@ class ProxmoxCluster:
         self._settings = settings
         self._shell = shell
 
-    def target_error(self, node: str, vmid: str = "") -> str:
-        """Return a block reason for an invalid node or VMID, else an empty string."""
-        return self._target_error(node, vmid)
+    def target_error(self, node: str, vmid: str = "", *, require_guest: bool = False) -> str:
+        """Return a block reason for an invalid node or VMID, else an empty string.
+
+        With `require_guest`, an empty VMID is also invalid.
+        """
+        node_s = str(node).strip()
+        vmid_s = str(vmid).strip()
+        if node_s not in self._settings.allowed_nodes:
+            return f"invalid node '{node_s}'"
+        if require_guest and not vmid_s:
+            return "invalid vmid ''"
+        if vmid_s and not _is_vmid(vmid_s):
+            return f"invalid vmid '{vmid_s}'"
+        return ""
 
     async def inspect_node(self, node: str, vmid: str = "", unit: str = "") -> str:
         """Return read-only node diagnostics as text, never raising."""
@@ -112,8 +123,8 @@ class ProxmoxCluster:
     async def list_guests(self, node: str) -> str:
         """Return the LXC and VM list for one node as text, never raising."""
         node_s = str(node).strip()
-        if node_s not in self._settings.allowed_nodes:
-            return f"invalid node: {node_s}"
+        if reason := self.target_error(node_s):
+            return f"blocked: {reason}"
         res = await self._shell.run(
             node_s,
             _wrap("", "echo '--- LXCs ---'; pct list; echo '--- VMs ---'; qm list"),
@@ -232,7 +243,7 @@ class ProxmoxCluster:
         """Restart one Docker container inside an LXC container."""
         node_s = str(node).strip()
         vmid_s = str(vmid).strip()
-        if reason := self._target_error(node_s, vmid_s, require_guest=True):
+        if reason := self.target_error(node_s, vmid_s, require_guest=True):
             return ActionOutcome(status="blocked", reason=reason)
         if not re.fullmatch(r"[A-Za-z0-9_.-]+", container):
             return ActionOutcome(status="blocked", reason=f"invalid container '{container}'")
@@ -246,7 +257,7 @@ class ProxmoxCluster:
         """Start, stop, or reboot one LXC or QEMU guest."""
         node_s = str(node).strip()
         vmid_s = str(vmid).strip()
-        if reason := self._target_error(node_s, vmid_s, require_guest=True):
+        if reason := self.target_error(node_s, vmid_s, require_guest=True):
             return ActionOutcome(status="blocked", reason=reason)
         if verb not in ("start", "stop", "reboot"):
             return ActionOutcome(status="blocked", reason=f"invalid verb '{verb}'")
@@ -258,7 +269,7 @@ class ProxmoxCluster:
         """Start a guest only when its config sets `onboot: 1` and it is stopped."""
         node_s = str(node).strip()
         vmid_s = str(vmid).strip()
-        if reason := self._target_error(node_s, vmid_s, require_guest=True):
+        if reason := self.target_error(node_s, vmid_s, require_guest=True):
             return ActionOutcome(status="blocked", reason=reason)
         config = await self._shell.run(
             node_s,
@@ -376,23 +387,12 @@ class ProxmoxCluster:
     def _unit_error(
         self, node: str, unit: str, vmid: str = "", *, require_guest: bool = False
     ) -> str:
-        if reason := self._target_error(node, vmid, require_guest=require_guest):
+        if reason := self.target_error(node, vmid, require_guest=require_guest):
             return reason
         if not re.fullmatch(r"[A-Za-z0-9@._-]+", unit):
             return f"invalid unit name '{unit}'"
         if unit in BLOCKED_SYSTEMD_UNITS:
             return f"unit '{unit}' is protected from auto-restart"
-        return ""
-
-    def _target_error(self, node: str, vmid: str = "", *, require_guest: bool = False) -> str:
-        node_s = str(node).strip()
-        vmid_s = str(vmid).strip()
-        if node_s not in self._settings.allowed_nodes:
-            return f"invalid node '{node_s}'"
-        if require_guest and not vmid_s:
-            return "invalid vmid ''"
-        if vmid_s and not _is_vmid(vmid_s):
-            return f"invalid vmid '{vmid_s}'"
         return ""
 
     async def _run(
