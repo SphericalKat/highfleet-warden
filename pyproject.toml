@@ -25,6 +25,7 @@ dev = [
     "pytest>=8.0.0",
     "pytest-asyncio>=0.24.0",
     "ruff>=0.8.0",
+    "ty>=1.3.0",
 ]
 
 [project.scripts]
@@ -42,5 +43,68 @@ line-length = 100
 target-version = "py311"
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "RUF"]
-ignore = ["E501"]
+select = [
+    "E",     # pycodestyle errors
+    "W",     # pycodestyle warnings
+    "F",     # Pyflakes (unused/hallucinated imports and variables)
+    "I",     # isort
+    "UP",    # pyupgrade (modern Python syntax)
+    "B",     # flake8-bugbear (mutable defaults, closure traps, common bugs)
+    "ASYNC", # flake8-async (blocking calls and async pitfalls)
+    "BLE",   # flake8-blind-except (flags broad except Exception)
+    "S",     # flake8-bandit (security checks, try-except-pass)
+    "DTZ",   # flake8-datetimez (no naive datetimes)
+    "C90",   # McCabe complexity (stops monolithic functions)
+    "PL",    # Pylint (errors, warnings, refactor limits)
+    "SIM",   # flake8-simplify (flattens verbose control flow)
+    "C4",    # flake8-comprehensions
+    "PIE",   # flake8-pie
+    "RET",   # flake8-return
+    "PTH",   # flake8-use-pathlib
+    "PERF",  # perflint
+    "ARG",   # flake8-unused-arguments
+    "ANN",   # flake8-annotations (requires annotations, flags Any)
+    "PGH",   # pygrep-hooks (bans bare type: ignore and noqa)
+    "ERA",   # eradicate (no commented-out code)
+    "PT",    # flake8-pytest-style
+    "TRY",   # tryceratops (exception handling)
+    "RUF",   # Ruff-specific rules (including unused noqa)
+]
+ignore = [
+    "E501",    # Handled by ruff format
+    "B008",    # FastAPI Depends() in defaults
+    "PLR2004", # Magic value comparisons
+    "TRY003",  # Long exception messages
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["S101", "S108", "ANN", "ARG", "PLR0913"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.ruff.lint.pylint]
+max-args = 6
+max-branches = 10
+max-statements = 40
+
+[tool.ty.environment]
+python-version = "3.11"
+
+[tool.ty.rules]
+# Block agent escape hatches
+blanket-ignore-comment = "error"
+unused-ignore-comment = "error"
+unused-type-ignore-comment = "error"
+disjoint-cast = "error"
+redundant-cast = "error"
+
+# Stricter type, async, dependency, and Pydantic checks
+unused-awaitable = "error"
+missing-type-argument = "error"
+missing-direct-dependency = "error"
+possibly-missing-attribute = "error"
+possibly-unresolved-reference = "error"
+pydantic-discarded-extra-argument = "error"
+redundant-condition = "error"
+division-by-zero = "error"
