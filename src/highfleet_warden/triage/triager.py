@@ -12,8 +12,7 @@ from pydantic_ai.usage import UsageLimits
 
 from highfleet_warden.config import Settings
 from highfleet_warden.infra.messaging import SendResult
-from highfleet_warden.infra.observability import ProxmoxInspector
-from highfleet_warden.infra.proxmox import normalize_unit_name
+from highfleet_warden.infra.proxmox import ProxmoxInspector, normalize_unit_name
 from highfleet_warden.infra.ssh import SSHClient
 from highfleet_warden.schemas import WebhookAlert, WebhookPayload, WebhookResponse
 from highfleet_warden.telemetry import MetricsRegistry, log_json

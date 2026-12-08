@@ -11,7 +11,7 @@ from pydantic_ai.usage import UsageLimits
 
 from highfleet_warden.config import Settings
 from highfleet_warden.infra.llm import build_chat_model
-from highfleet_warden.infra.observability import ProxmoxInspector
+from highfleet_warden.infra.proxmox import ProxmoxInspector
 from highfleet_warden.infra.sandbox import run_monty_script
 from highfleet_warden.infra.ssh import SSHClient
 from highfleet_warden.operator.models import (

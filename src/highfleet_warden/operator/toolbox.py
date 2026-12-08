@@ -17,8 +17,8 @@ import httpx
 from pydantic import BaseModel, Field
 
 from highfleet_warden.config import Settings
-from highfleet_warden.infra.observability import ProxmoxInspector, query_logs, query_metrics
-from highfleet_warden.infra.proxmox import ActionOutcome, ProxmoxActions
+from highfleet_warden.infra.observability import query_logs, query_metrics
+from highfleet_warden.infra.proxmox import ActionOutcome, ProxmoxActions, ProxmoxInspector
 from highfleet_warden.infra.ssh import SSHClient, SSHExecOptions
 from highfleet_warden.operator.models import ApprovalDecision, OperatorDeps
 from highfleet_warden.telemetry import log_json

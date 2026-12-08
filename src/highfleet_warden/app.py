@@ -11,7 +11,7 @@ from fastapi.responses import PlainTextResponse
 
 from highfleet_warden import __version__
 from highfleet_warden.config import Settings
-from highfleet_warden.infra.observability import ProxmoxInspector
+from highfleet_warden.infra.proxmox import ProxmoxInspector
 from highfleet_warden.infra.ssh import SSHClient
 from highfleet_warden.operator import Operator
 from highfleet_warden.schemas import HealthResponse, WebhookPayload, WebhookResponse

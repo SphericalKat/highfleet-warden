@@ -7,7 +7,8 @@ from pydantic_ai import Agent, RunContext
 
 from highfleet_warden.config import Settings
 from highfleet_warden.infra.llm import build_chat_model
-from highfleet_warden.infra.observability import ProxmoxInspector, query_logs, query_metrics
+from highfleet_warden.infra.observability import query_logs, query_metrics
+from highfleet_warden.infra.proxmox import ProxmoxInspector
 from highfleet_warden.infra.sandbox import run_monty_script
 from highfleet_warden.telemetry import MetricsRegistry
 from highfleet_warden.triage.models import InvestigationDeps, InvestigationReport

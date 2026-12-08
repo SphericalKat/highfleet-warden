@@ -1,4 +1,4 @@
-"""Allowlisted write-side Proxmox VE actions executed over SSH."""
+"""Proxmox VE SSH inspection and allowlisted remediation actions."""
 
 from __future__ import annotations
 
@@ -106,6 +106,62 @@ class ProxmoxActions:
 def normalize_unit_name(unit: str) -> str:
     """Return a systemd unit name without the optional `.service` suffix."""
     return unit[:-8] if unit.endswith(".service") else unit
+
+
+class ProxmoxInspector:
+    """Runs read-only SSH diagnostics against allowlisted Proxmox nodes."""
+
+    def __init__(self, settings: Settings, ssh: SSHClient) -> None:
+        self._settings = settings
+        self._ssh = ssh
+
+    async def inspect_node(self, node: str, vmid: str = "", unit: str = "") -> str:
+        if node not in self._settings.allowed_nodes:
+            return (
+                f"(node '{node}' is not in allowed cluster nodes "
+                f"{sorted(self._settings.allowed_nodes)})"
+            )
+        parts = [
+            "echo '--- uptime ---'; uptime",
+            "echo '--- df / ---'; df -h /",
+            "echo '--- failed units ---'; systemctl --failed --no-pager --plain",
+        ]
+        if unit and re.fullmatch(r"[A-Za-z0-9@._-]+", unit):
+            parts.append(
+                f"echo '--- unit {unit} ---'; systemctl status {unit} --no-pager -n 10 || true"
+            )
+        vmid_s = str(vmid).strip()
+        if vmid_s and vmid_s.isdigit():
+            parts.append(
+                f"echo '--- guest {vmid_s} ---'; pct status {vmid_s} 2>/dev/null || qm status {vmid_s} 2>/dev/null || true"
+            )
+            parts.append(
+                f"pct config {vmid_s} 2>/dev/null | grep -E '^(hostname|onboot|memory|cores|rootfs):' || true"
+            )
+            parts.append(
+                f"echo '--- inside lxc {vmid_s} failed units ---'; pct exec {vmid_s} -- systemctl --failed --no-pager --plain 2>/dev/null || true"
+            )
+            if unit and re.fullmatch(r"[A-Za-z0-9@._-]+", unit):
+                parts.append(
+                    f"echo '--- inside lxc {vmid_s} unit {unit} ---'; pct exec {vmid_s} -- systemctl status {unit} --no-pager -n 10 2>/dev/null || true"
+                )
+            parts.append(
+                f"echo '--- inside lxc {vmid_s} docker ---'; pct exec {vmid_s} -- docker ps -a --format '{{{{.Names}}}}|{{{{.State}}}}|{{{{.Status}}}}' 2>/dev/null || true"
+            )
+        res = await self._ssh.run(node, "; ".join(parts), SSHExecOptions(timeout_seconds=10.0))
+        if res.returncode != 0 and not res.stdout:
+            return f"(SSH failed rc={res.returncode}: {res.stderr})"
+        return res.stdout[:2500]
+
+    async def list_guests(self, node: str) -> str:
+        if node not in self._settings.allowed_nodes:
+            return f"invalid node: {node}"
+        res = await self._ssh.run(
+            node,
+            "echo '--- LXCs ---'; pct list; echo '--- VMs ---'; qm list",
+            SSHExecOptions(timeout_seconds=10.0),
+        )
+        return res.stdout if res.returncode == 0 else f"error (rc={res.returncode}): {res.stderr}"
 
 
 def _is_vmid(vmid: str) -> bool:
