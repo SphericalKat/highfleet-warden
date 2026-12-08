@@ -8,7 +8,17 @@ from dataclasses import dataclass
 from pydantic import BaseModel, Field
 
 ToolCallback = Callable[[str], Awaitable[None]]
-ApproveCallback = Callable[[str, str, str], Awaitable[tuple[bool, str]]]
+
+
+@dataclass(frozen=True)
+class ApprovalDecision:
+    """Typed operator approval outcome: whether the action ran and why not."""
+
+    approved: bool
+    reason: str = ""
+
+
+ApproveCallback = Callable[[str, str, str], Awaitable[ApprovalDecision]]
 
 
 @dataclass(frozen=True)

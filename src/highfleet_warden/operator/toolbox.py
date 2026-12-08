@@ -15,10 +15,11 @@ from typing import Any
 
 import httpx
 
-from highfleet_warden.config import BLOCKED_SYSTEMD_UNITS, Settings
+from highfleet_warden.config import Settings
 from highfleet_warden.infra.observability import ProxmoxInspector, query_logs, query_metrics
+from highfleet_warden.infra.proxmox import ActionOutcome, ProxmoxActions
 from highfleet_warden.infra.ssh import SSHClient, SSHExecOptions
-from highfleet_warden.operator.models import OperatorDeps
+from highfleet_warden.operator.models import ApprovalDecision, OperatorDeps
 from highfleet_warden.telemetry import log_json
 
 
@@ -41,6 +42,7 @@ class OperatorToolbox:
         self._settings = settings
         self._ssh = ssh
         self._inspector = inspector
+        self._actions = ProxmoxActions(settings, ssh)
 
     def build_lookup(self, deps: OperatorDeps) -> dict[str, Callable[..., Any]]:
         raw: dict[str, Callable[..., Awaitable[str]]] = {
@@ -157,9 +159,9 @@ class OperatorToolbox:
         target = f"{node_s} / lxc/{vmid_s}" if vmid_s else node_s
         data = str(content)
         preview = f"Path: {p} ({len(data)} bytes, {len(data.splitlines())} lines)\n\n{data[:2400]}"
-        approved, reason = await self._request_approval(deps, "Approve write_file?", target, preview)
-        if not approved:
-            return reason
+        decision = await self._request_approval(deps, "Approve write_file?", target, preview)
+        if not decision.approved:
+            return decision.reason
 
         cmd = f'mkdir -p "$(dirname {shlex.quote(p)})" && cat > {shlex.quote(p)}'
         res = await self._ssh.run_target(
@@ -212,11 +214,11 @@ class OperatorToolbox:
         )
         diff_preview = "".join(diff_lines)[:2600] or f"Update {p}"
         target = f"{node_s} / lxc/{vmid_s}" if vmid_s else node_s
-        approved, reason = await self._request_approval(
+        decision = await self._request_approval(
             deps, "Approve edit_file?", target, diff_preview
         )
-        if not approved:
-            return reason
+        if not decision.approved:
+            return decision.reason
 
         write_res = await self._ssh.run_target(
             node_s,
@@ -231,88 +233,27 @@ class OperatorToolbox:
         )
 
     async def restart_systemd_unit(self, node: str, unit: str) -> str:
-        clean_unit = unit[:-8] if unit.endswith(".service") else unit
-        if (
-            node not in self._settings.allowed_nodes
-            or not re.fullmatch(r"[A-Za-z0-9@._-]+", clean_unit)
-            or clean_unit in BLOCKED_SYSTEMD_UNITS
-        ):
-            return f"blocked: {node}/{clean_unit}"
-        res = await self._ssh.run(
-            node, f"systemctl restart {clean_unit}", SSHExecOptions(timeout_seconds=15.0)
-        )
-        return "ok" if res.returncode == 0 else f"failed (rc={res.returncode}): {res.stderr or res.stdout}"
+        return _render_outcome(await self._actions.restart_systemd_unit(node, unit))
 
     async def restart_lxc_service(self, node: str, vmid: str, unit: str) -> str:
-        clean_unit = unit[:-8] if unit.endswith(".service") else unit
-        if (
-            node not in self._settings.allowed_nodes
-            or not str(vmid).isdigit()
-            or not re.fullmatch(r"[A-Za-z0-9@._-]+", clean_unit)
-            or clean_unit in BLOCKED_SYSTEMD_UNITS
-        ):
-            return f"blocked: {node}/lxc/{vmid}/{clean_unit}"
-        res = await self._ssh.run(
-            node,
-            f"pct exec {vmid} -- sh -c 'if command -v systemctl >/dev/null 2>&1; then systemctl restart {clean_unit}; else rc-service {clean_unit} restart; fi'",
-            SSHExecOptions(timeout_seconds=20.0),
-        )
-        return "ok" if res.returncode == 0 else f"failed (rc={res.returncode}): {res.stderr or res.stdout}"
+        return _render_outcome(await self._actions.restart_lxc_service(node, vmid, unit))
 
     async def restart_lxc_docker_container(self, node: str, vmid: str, container: str) -> str:
-        if (
-            node not in self._settings.allowed_nodes
-            or not str(vmid).isdigit()
-            or not re.fullmatch(r"[A-Za-z0-9_.-]+", container)
-        ):
-            return f"blocked: {node}/lxc/{vmid}/{container}"
-        res = await self._ssh.run(
-            node,
-            f"pct exec {vmid} -- docker restart {container}",
-            SSHExecOptions(timeout_seconds=30.0),
+        return _render_outcome(
+            await self._actions.restart_lxc_docker_container(node, vmid, container)
         )
-        return "ok" if res.returncode == 0 else f"failed (rc={res.returncode}): {res.stderr or res.stdout}"
 
     async def guest_power(self, node: str, vmid: str, verb: str) -> str:
-        vmid_s = str(vmid)
-        if (
-            node not in self._settings.allowed_nodes
-            or not vmid_s.isdigit()
-            or verb not in ("start", "stop", "reboot")
-        ):
-            return f"blocked: {node}/{vmid_s}/{verb}"
-        res = await self._ssh.run(
-            node,
-            f"pct {verb} {vmid_s} 2>/dev/null || qm {verb} {vmid_s}",
-            SSHExecOptions(timeout_seconds=30.0),
-        )
-        return "ok" if res.returncode == 0 else f"failed (rc={res.returncode}): {res.stderr or res.stdout}"
+        return _render_outcome(await self._actions.power_guest(node, vmid, verb))
 
     async def reload_caddy(self) -> str:
-        if (
-            not self._settings.caddy_node
-            or not self._settings.caddy_vmid.isdigit()
-            or self._settings.caddy_node not in self._settings.allowed_nodes
-        ):
-            return "blocked: CADDY_NODE and CADDY_VMID are not configured"
-        res = await self._ssh.run(
-            self._settings.caddy_node,
-            f"pct exec {self._settings.caddy_vmid} -- systemctl reload caddy",
-            SSHExecOptions(timeout_seconds=15.0),
-        )
-        return "ok" if res.returncode == 0 else f"failed (rc={res.returncode}): {res.stderr or res.stdout}"
+        return _render_outcome(await self._actions.reload_caddy())
 
     async def vacuum_journal(self, node: str) -> str:
-        if node not in self._settings.allowed_nodes:
-            return f"blocked: {node}"
-        res = await self._ssh.run(
-            node, "journalctl --vacuum-size=200M", SSHExecOptions(timeout_seconds=20.0)
-        )
-        return (
-            res.stdout or "ok"
-            if res.returncode == 0
-            else f"failed (rc={res.returncode}): {res.stderr or res.stdout}"
-        )
+        outcome = await self._actions.vacuum_journal(node)
+        if outcome.status == "executed":
+            return outcome.stdout or "ok"
+        return _render_outcome(outcome)
 
     async def run_bash(
         self,
@@ -330,11 +271,11 @@ class OperatorToolbox:
         clamped_timeout = max(5.0, min(float(timeout_seconds), 120.0))
 
         target = f"{node_s} / lxc/{vmid_s}" if vmid_s else node_s
-        approved, reason = await self._request_approval(
+        decision = await self._request_approval(
             deps, "Approve bash command?", target, cmd_str
         )
-        if not approved:
-            return reason
+        if not decision.approved:
+            return decision.reason
 
         res = await self._ssh.run_target(
             node_s,
@@ -352,9 +293,9 @@ class OperatorToolbox:
 
     async def _request_approval(
         self, deps: OperatorDeps, title: str, target: str, preview: str
-    ) -> tuple[bool, str]:
+    ) -> ApprovalDecision:
         if deps.approve is None:
-            return False, "denied: no approval handler configured"
+            return ApprovalDecision(approved=False, reason="denied: no approval handler configured")
         return await deps.approve(title, target, preview)
 
     def _validate_target(self, node: str, vmid: str) -> _TargetCheck:
@@ -456,3 +397,11 @@ async def search_web(exa_mcp_url: str, query: str, max_results: int = 5) -> str:
         return ("\n\n".join(texts).strip() or "(no search results)")[:6000]
     except (httpx.HTTPError, ValueError) as exc:
         return f"(search_web failed: {exc})"
+
+
+def _render_outcome(outcome: ActionOutcome) -> str:
+    if outcome.status == "executed":
+        return "ok"
+    if outcome.status == "blocked":
+        return f"blocked: {outcome.reason}"
+    return f"failed (rc={outcome.returncode}): {outcome.stderr or outcome.stdout}"
