@@ -222,6 +222,8 @@ def _walk_function_body(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> list[ast.
 
 
 def _check_class_cohesion(path: Path, cls: ast.ClassDef) -> list[Finding]:
+    if any(_annotation_name(base) == "Protocol" for base in cls.bases):
+        return []
     methods = [
         node
         for node in cls.body

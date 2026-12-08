@@ -3,7 +3,9 @@
 ## Design Principles
 
 Build **deep modules**: hide substantial logic behind a small, cohesive interface.
-Apply the **deletion test** before keeping a helper or class: if inlining it removes indirection without duplicating logic across multiple callers, inline it.
+Apply the **deletion test** before keeping a helper, class, or file: if inlining or folding it into its sole caller removes indirection without duplicating logic across multiple callers, fold it in.
+Keep entrypoints (`app.py`, `cli.py`) thin: they wire top-level deep modules and expose the HTTP/CLI seam, owning zero domain parsing, orchestration pipelines, callback plumbing, or dangling helpers.
+Co-locate single-caller sub-steps inside the deep module that owns the workflow rather than scattering one pipeline across many shallow files or leaking internal collaborators up to the entrypoint.
 
 **Parse at the seam**: convert untrusted JSON, alert payloads, and external responses into typed Pydantic models or dataclasses at the I/O boundary.
 Pass typed models between internal functions and methods instead of raw `dict[str, Any]` or multi-element tuples.
