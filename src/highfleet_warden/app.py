@@ -11,6 +11,7 @@ from fastapi.responses import PlainTextResponse
 
 from highfleet_warden import __version__
 from highfleet_warden.config import Settings
+from highfleet_warden.infra.llm import build_chat_model
 from highfleet_warden.infra.proxmox import ProxmoxCluster
 from highfleet_warden.infra.ssh import SSHShell
 from highfleet_warden.operator import Operator
@@ -23,6 +24,7 @@ configure_telemetry()
 settings = Settings.from_env()
 metrics = MetricsRegistry()
 cluster = ProxmoxCluster(settings, SSHShell(settings))
+model = build_chat_model(settings)
 
 
 @contextlib.asynccontextmanager
@@ -40,8 +42,9 @@ async def lifespan(app_: FastAPI) -> AsyncGenerator[None, None]:
             settings=settings,
             metrics=metrics,
             cluster=cluster,
-            notify=telegram.send_alert,
+            model=model,
             http_client=http_client,
+            notify=telegram.send_alert,
         )
         app_.state.triager = triager
         async with telegram.running():

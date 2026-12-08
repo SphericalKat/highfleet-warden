@@ -169,9 +169,3 @@ class AlertTriageRecord(BaseModel):
             if report and action.status != "executed"
             else "",
         )
-
-
-@dataclass
-class InvestigationDeps:
-    alert: FiringAlert
-    collected_evidence: list[str]
