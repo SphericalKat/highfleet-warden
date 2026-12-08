@@ -10,27 +10,23 @@ from typing import Annotated
 from pydantic import Field, ValidationInfo, computed_field, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
-BLOCKED_SYSTEMD_UNITS: frozenset[str] = frozenset(
-    {
-        "ssh",
-        "sshd",
-        "networking",
-        "ifupdown2",
-        "corosync",
-        "pve-cluster",
-        "systemd-journald",
-    }
-)
-
-ALLOWED_ACTIONS: tuple[str, ...] = (
-    "restart_systemd_unit",
-    "restart_lxc_service",
-    "restart_lxc_docker_container",
-    "start_guest",
-    "restart_guest",
-    "reload_caddy",
-    "clear_journal_vacuum",
-)
+ALLOWED_ACTIONS: dict[str, str] = {
+    "restart_systemd_unit": "Restart a failed host systemd unit on a Proxmox node.",
+    "restart_lxc_service": (
+        "Restart a failed systemd or OpenRC service inside a running LXC container."
+    ),
+    "restart_lxc_docker_container": (
+        "Restart an unhealthy, restarting, or crashed Docker container inside a running LXC."
+    ),
+    "start_guest": "Start a stopped LXC container or VM that has onboot=1 enabled.",
+    "restart_guest": (
+        "Gracefully reboot a running but unhealthy or unresponsive LXC container or VM."
+    ),
+    "reload_caddy": "Reload Caddy reverse proxy when ingress is degraded or returning 5xx.",
+    "clear_journal_vacuum": (
+        "Vacuum systemd journal logs to 200M due to host root disk pressure."
+    ),
+}
 
 DEFAULT_WARDEN_MODEL = "gpt-4o-mini"
 DEFAULT_DECISION_MODEL = "microsoft/decision-1.1"
