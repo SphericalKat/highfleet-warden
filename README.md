@@ -12,16 +12,13 @@ Automated alert triage, deterministic self-healing, and an interactive Telegram 
 
 ## Module layout
 
+- `src/highfleet_warden/app.py`: thin FastAPI entrypoint (`/health`, `/metrics`, `/webhook`) wiring the two subsystems.
+- `src/highfleet_warden/cli.py`: Uvicorn CLI entrypoint.
 - `src/highfleet_warden/config.py`: environment-driven `Settings` and safety allowlists.
-- `src/highfleet_warden/ssh.py`: async SSH runner for Proxmox hosts and `pct exec` LXC targets.
-- `src/highfleet_warden/observability.py`: VictoriaMetrics, VictoriaLogs, and Proxmox node/guest inspection.
-- `src/highfleet_warden/web.py`: public Exa MCP web search (`https://mcp.exa.ai/mcp`) and URL fetching.
-- `src/highfleet_warden/sandbox.py`: Pydantic Monty `AsyncMonty` execution wrapper.
-- `src/highfleet_warden/decisions.py`: Vercel AI Gateway Decisions API client.
-- `src/highfleet_warden/remediation.py`: rate limiter and allowlisted non-destructive action executor.
-- `src/highfleet_warden/telegram.py`: Telegram Bot API client, inline approval workflow, and polling loop.
-- `src/highfleet_warden/agents/`: PydanticAI investigator and interactive operator agents.
-- `src/highfleet_warden/app.py`: FastAPI app factory (`/health`, `/metrics`, `/webhook`).
+- `src/highfleet_warden/telemetry.py`: structured JSON logging, OpenTelemetry setup, and Prometheus metrics.
+- `src/highfleet_warden/infra/`: shared adapters (`ssh.py`, `observability.py`, `sandbox.py`, `telegram.py`).
+- `src/highfleet_warden/triage/`: alert triage subsystem (`AlertTriager`, alert models and label parsing, investigation agent, Decisions API client, rate-limited auto-remediation, and alert HTML formatting).
+- `src/highfleet_warden/operator/`: interactive Telegram SRE operator (`TelegramOperator`, inline approval workflow, operator agent, Monty toolbox, and web search/fetching).
 
 ## Configuration
 
