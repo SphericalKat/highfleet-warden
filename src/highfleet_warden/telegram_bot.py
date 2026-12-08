@@ -8,12 +8,13 @@ import html
 import re
 import secrets
 import time
-from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
 from pydantic_ai.messages import ModelMessage
 from telegram import (
+    Bot,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     LinkPreviewOptions,
@@ -53,9 +54,6 @@ _TAG_RE = re.compile(r"<(/?)([a-zA-Z][a-zA-Z0-9]*)[^>]*>")
 class _PendingApproval:
     future: asyncio.Future[bool]
     user_id: str
-    chat_id: int
-    message_id: int
-    prompt_html: str
 
 
 @dataclass(frozen=True)
@@ -125,7 +123,6 @@ class TelegramRuntime:
             app.add_handler(CallbackQueryHandler(self._on_callback_query))
             app.add_error_handler(self._on_error)
             self._app = app
-            self._outbox = _BotOutbox(app)
 
     @contextlib.asynccontextmanager
     async def running(self) -> AsyncGenerator[None, None]:
@@ -183,49 +180,22 @@ class TelegramRuntime:
         async with self._chat_lock(chat_id):
             await self._run_turn(run_operator, text.strip(), chat_id, user_id)
 
-    async def handle_callback(
-        self,
-        user_id: str,
-        data: str,
-        answer: Callable[[str], Awaitable[None]] | None = None,
-    ) -> str:
-        """Resolve one inline-button callback; return the toast text to answer with.
-
-        When ``answer`` is provided, it runs before the prompt is edited so the
-        callback toast reaches the user first.
-        """
-        toast: str
-        pending: _PendingApproval | None = None
-        status_text = ""
+    async def handle_callback(self, user_id: str, data: str) -> str:
+        """Resolve one inline-button callback; return the toast text to answer with."""
         if user_id not in self._settings.telegram_allowed_user_ids:
             log_json("telegram_callback_unauthorized", user_id=user_id, data=data[:64])
-            toast = "Unauthorized."
-        elif ":" not in data:
-            toast = "Unknown action."
-        else:
-            action, approval_id = data.split(":", 1)
-            candidate = self._pending_approvals.get(approval_id)
-            if action not in ("approve", "deny"):
-                toast = "Unknown action."
-            elif candidate is None or candidate.future.done():
-                toast = "Expired or already handled."
-            elif candidate.user_id != user_id:
-                toast = "Only the requester can approve this."
-            else:
-                approved = action == "approve"
-                candidate.future.set_result(approved)
-                pending = candidate
-                status_text = "✅ Approved" if approved else "❌ Denied by user"
-                toast = "Approved, running..." if approved else "Denied."
-        if answer is not None:
-            await answer(toast)
-        if pending is not None:
-            await self._try_edit(
-                pending.chat_id,
-                pending.message_id,
-                f"{pending.prompt_html}\n\n<b>Status:</b> {status_text}",
-            )
-        return toast
+            return "Unauthorized."
+        action, sep, approval_id = data.partition(":")
+        if not sep or action not in ("approve", "deny"):
+            return "Unknown action."
+        pending = self._pending_approvals.get(approval_id)
+        if pending is None or pending.future.done():
+            return "Expired or already handled."
+        if pending.user_id != user_id:
+            return "Only the requester can approve this."
+        approved = action == "approve"
+        pending.future.set_result(approved)
+        return "Approved, running..." if approved else "Denied."
 
     async def _start(self) -> bool:
         """Initialize and start polling, degrading gracefully when Telegram is unavailable."""
@@ -244,11 +214,13 @@ class TelegramRuntime:
             log_json("telegram_startup_error", error=str(exc))
             await self._stop()
             return False
+        self._outbox = _BotOutbox(self._app.bot)
         return True
 
     async def _stop(self) -> None:
         if self._app is None:
             return
+        self._outbox = None
         if self._app.updater is not None and self._app.updater.running:
             with contextlib.suppress(TelegramError, RuntimeError):
                 await self._app.updater.stop()
@@ -332,14 +304,11 @@ class TelegramRuntime:
         query = update.callback_query
         if query is None or query.from_user is None:
             return
-
-        async def _answer(text: str) -> None:
-            try:
-                await query.answer(text)
-            except TelegramError as exc:
-                log_json("telegram_callback_answer_error", error=str(exc))
-
-        await self.handle_callback(str(query.from_user.id), query.data or "", _answer)
+        toast = await self.handle_callback(str(query.from_user.id), query.data or "")
+        try:
+            await query.answer(toast)
+        except TelegramError as exc:
+            log_json("telegram_callback_answer_error", error=str(exc))
 
     async def _request_approval(
         self,
@@ -349,8 +318,6 @@ class TelegramRuntime:
         target: str,
         preview: str,
     ) -> ApprovalDecision:
-        if self._outbox is None:
-            return ApprovalDecision(approved=False, reason="error: telegram not configured")
         approval_id = secrets.token_hex(6)
         prompt_html = (
             f"<b>{html.escape(title)}</b> ({html.escape(target)})\n\n"
@@ -370,13 +337,7 @@ class TelegramRuntime:
 
         loop = asyncio.get_running_loop()
         future: asyncio.Future[bool] = loop.create_future()
-        self._pending_approvals[approval_id] = _PendingApproval(
-            future=future,
-            user_id=user_id,
-            chat_id=chat_id,
-            message_id=message_id,
-            prompt_html=prompt_html,
-        )
+        self._pending_approvals[approval_id] = _PendingApproval(future=future, user_id=user_id)
         log_json(
             "telegram_approval_requested",
             approval_id=approval_id,
@@ -406,6 +367,8 @@ class TelegramRuntime:
         finally:
             self._pending_approvals.pop(approval_id, None)
 
+        status_text = "✅ Approved" if approved else "❌ Denied by user"
+        await self._try_edit(chat_id, message_id, f"{prompt_html}\n\n<b>Status:</b> {status_text}")
         if not approved:
             self._metrics.inc("telegram_approvals_denied_total")
             log_json("telegram_approval_denied", approval_id=approval_id, target=target)
@@ -433,7 +396,7 @@ class TelegramRuntime:
     ) -> _SendOutcome:
         """Send one message, counting success and failure exactly once."""
         outbox = self._outbox
-        if outbox is None or (isinstance(outbox, _BotOutbox) and not outbox.active):
+        if outbox is None:
             return _SendOutcome(error="telegram not running")
         try:
             message_id = await outbox.send(chat_id, text_html, buttons)
@@ -484,21 +447,14 @@ class TelegramRuntime:
 
 
 class _BotOutbox:
-    """Production ChatOutbox backed by a running python-telegram-bot Application."""
+    """Production ChatOutbox backed by the bot of a polling python-telegram-bot Application."""
 
-    def __init__(self, app: Application[Any, Any, Any, Any, Any, Any]) -> None:
-        self._app = app
-
-    @property
-    def active(self) -> bool:
-        """Whether the backing PTB application is polling."""
-        return self._app.running
+    def __init__(self, bot: Bot) -> None:
+        self._bot = bot
 
     async def send(
         self, chat_id: int | str, text_html: str, buttons: Sequence[tuple[str, str]] = ()
     ) -> int:
-        if not self._app.running:
-            raise RuntimeError("telegram not running")
         markup = (
             InlineKeyboardMarkup(
                 [[InlineKeyboardButton(label, callback_data=data) for label, data in buttons]]
@@ -506,7 +462,7 @@ class _BotOutbox:
             if buttons
             else None
         )
-        sent = await self._app.bot.send_message(
+        sent = await self._bot.send_message(
             chat_id=chat_id,
             text=_truncate_html(text_html),
             parse_mode=ParseMode.HTML,
@@ -516,9 +472,7 @@ class _BotOutbox:
         return sent.message_id
 
     async def edit(self, chat_id: int | str, message_id: int, text_html: str) -> None:
-        if not self._app.running:
-            raise RuntimeError("telegram not running")
-        await self._app.bot.edit_message_text(
+        await self._bot.edit_message_text(
             chat_id=chat_id,
             message_id=message_id,
             text=_truncate_html(text_html),
@@ -527,9 +481,7 @@ class _BotOutbox:
         )
 
     async def typing(self, chat_id: int | str) -> None:
-        if not self._app.running:
-            raise RuntimeError("telegram not running")
-        await self._app.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+        await self._bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
 
 
 def format_operator_reply(reply: OperatorReply) -> str:
