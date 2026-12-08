@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import shlex
 from dataclasses import dataclass
 
@@ -57,6 +58,10 @@ class SSHClient:
             f"UserKnownHostsFile={self._settings.ssh_known_hosts}",
             "-o",
             "ConnectTimeout=5",
+            "-o",
+            "ServerAliveInterval=5",
+            "-o",
+            "ServerAliveCountMax=2",
             f"root@{ip}",
             remote_cmd,
         ]
@@ -71,21 +76,26 @@ class SSHClient:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
+        except OSError as exc:
+            return SSHResult(1, "", str(exc))
+        try:
             stdout_b, stderr_b = await asyncio.wait_for(
                 proc.communicate(input=opts.stdin_bytes),
                 timeout=opts.timeout_seconds,
             )
         except TimeoutError:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+                await proc.wait()
             return SSHResult(124, "", "ssh command timed out")
         except OSError as exc:
             return SSHResult(1, "", str(exc))
-        else:
-            stdout_s = stdout_b.decode("utf-8", errors="replace")
-            stderr_s = stderr_b.decode("utf-8", errors="replace")
-            if opts.strip_output:
-                stdout_s = stdout_s.strip()
-                stderr_s = stderr_s.strip()
-            return SSHResult(proc.returncode or 0, stdout_s, stderr_s)
+        stdout_s = stdout_b.decode("utf-8", errors="replace")
+        stderr_s = stderr_b.decode("utf-8", errors="replace")
+        if opts.strip_output:
+            stdout_s = stdout_s.strip()
+            stderr_s = stderr_s.strip()
+        return SSHResult(proc.returncode or 0, stdout_s, stderr_s)
 
     async def run_target(
         self,

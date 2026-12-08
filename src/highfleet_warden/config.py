@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import json
-import logging
-import os
 import tempfile
-from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Annotated
 
-logger = logging.getLogger("highfleet-warden")
+from pydantic import Field, ValidationInfo, computed_field, field_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 BLOCKED_SYSTEMD_UNITS: frozenset[str] = frozenset(
     {
@@ -33,98 +32,118 @@ ALLOWED_ACTIONS: tuple[str, ...] = (
     "clear_journal_vacuum",
 )
 
+DEFAULT_WARDEN_MODEL = "gpt-4o-mini"
+DEFAULT_DECISION_MODEL = "microsoft/decision-1.1"
 
-@dataclass(frozen=True)
-class Settings:
+
+class Settings(BaseSettings):  # design: ignore[DESIGN003] - settings expose independent views
     """Immutable configuration snapshot loaded from environment variables."""
 
-    vm_url: str
-    vl_url: str
-    litellm_url: str
-    litellm_api_key: str
-    warden_model: str
-    decision_api_url: str
-    ai_gateway_api_key: str
-    decision_model: str
-    decision_safe_threshold: float
-    decision_action_threshold: float
-    telegram_bot_token: str
-    telegram_chat_id: str
-    telegram_allowed_user_ids: frozenset[str]
-    ssh_key_path: str
-    ssh_known_hosts: str
-    pve_nodes: dict[str, str]
-    caddy_node: str
-    caddy_vmid: str
-    exa_api_key: str
+    model_config = SettingsConfigDict(
+        env_file=None,
+        extra="ignore",
+        frozen=True,
+        validate_by_name=True,
+        validate_default=True,
+        str_strip_whitespace=True,
+    )
+
+    vm_url: str = "http://127.0.0.1:8428"
+    vl_url: str = "http://127.0.0.1:9428"
+    litellm_url: str = "http://127.0.0.1:4000/v1"
+    litellm_api_key: str = ""
+    warden_model: str = DEFAULT_WARDEN_MODEL
+    decision_api_url: str = "https://ai-gateway.vercel.sh/v1"
+    ai_gateway_api_key: str = ""
+    decision_model: str = DEFAULT_DECISION_MODEL
+    decision_safe_threshold: float = 0.70
+    decision_action_threshold: float = 0.75
+    telegram_bot_token: str = ""
+    telegram_chat_id: str = ""
+    telegram_allowed_user_ids: Annotated[frozenset[str], NoDecode] = frozenset()
+    ssh_key_path: str = "/root/.ssh/id_ed25519"
+    ssh_known_hosts: str = str(Path(tempfile.gettempdir()) / "warden_known_hosts")
+    pve_nodes: Annotated[dict[str, str], NoDecode, Field(validation_alias="PVE_NODES_JSON")] = (
+        Field(default_factory=dict)
+    )
+    caddy_node: str = ""
+    caddy_vmid: str = ""
+    exa_api_key: str = ""
     cooldown_seconds: int = 600
     max_actions_per_hour: int = 6
     approval_timeout_seconds: float = 300.0
     alert_dedup_seconds: int = 14400
-    request_limit: int = 50
-    ip_to_node: dict[str, str] = field(init=False)
-    allowed_nodes: frozenset[str] = field(init=False)
-    exa_mcp_url: str = field(init=False)
+    request_limit: int = Field(default=50, validation_alias="AGENT_REQUEST_LIMIT")
 
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "ip_to_node", {ip: node for node, ip in self.pve_nodes.items()})
-        object.__setattr__(self, "allowed_nodes", frozenset(self.pve_nodes.keys()))
-        exa_url = (
-            f"https://mcp.exa.ai/mcp?exaApiKey={self.exa_api_key}"
-            if self.exa_api_key
-            else "https://mcp.exa.ai/mcp"
-        )
-        object.__setattr__(self, "exa_mcp_url", exa_url)
+    @computed_field
+    @property
+    def ip_to_node(self) -> dict[str, str]:
+        return {ip: node for node, ip in self.pve_nodes.items()}
 
+    @computed_field
+    @property
+    def allowed_nodes(self) -> frozenset[str]:
+        return frozenset(self.pve_nodes)
+
+    @computed_field
+    @property
+    def exa_mcp_url(self) -> str:
+        if not self.exa_api_key:
+            return "https://mcp.exa.ai/mcp"
+        return f"https://mcp.exa.ai/mcp?exaApiKey={self.exa_api_key}"
+
+    @computed_field
     @property
     def telegram_chat_enabled(self) -> bool:
         return bool(self.telegram_bot_token and self.telegram_allowed_user_ids)
 
+    @field_validator("vm_url", "vl_url", "litellm_url", "decision_api_url", mode="after")
+    @classmethod
+    def _strip_url_trailing_slash(cls, value: str) -> str:
+        return value.rstrip("/")
+
+    @field_validator("warden_model", "decision_model", mode="after")
+    @classmethod
+    def _apply_model_default(cls, value: str, info: ValidationInfo) -> str:
+        default = (
+            DEFAULT_WARDEN_MODEL if info.field_name == "warden_model" else DEFAULT_DECISION_MODEL
+        )
+        return value or default
+
+    @field_validator("pve_nodes", mode="before")
+    @classmethod
+    def _parse_pve_nodes(cls, value: object) -> dict[str, str]:
+        if value is None:
+            return {}
+        if isinstance(value, str):
+            raw = value.strip()
+            if not raw:
+                return {}
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"PVE_NODES_JSON is not valid JSON: {exc}") from exc
+        else:
+            parsed = value
+        if not isinstance(parsed, dict):
+            raise ValueError(  # noqa: TRY004 - config errors must surface as ValueError
+                "PVE_NODES_JSON must be a JSON object"
+            )
+        return {
+            str(node).strip(): str(ip).strip()
+            for node, ip in parsed.items()
+            if str(node).strip() and str(ip).strip()
+        }
+
+    @field_validator("telegram_allowed_user_ids", mode="before")
+    @classmethod
+    def _parse_telegram_user_ids(cls, value: object) -> frozenset[str]:
+        if isinstance(value, str):
+            return frozenset(uid.strip() for uid in value.split(",") if uid.strip().isdigit())
+        if isinstance(value, (list, tuple, set, frozenset)):
+            return frozenset(str(uid).strip() for uid in value if str(uid).strip())
+        return frozenset()
+
     @classmethod
     def from_env(cls) -> Settings:
-        raw_nodes = os.getenv("PVE_NODES_JSON", "").strip()
-        pve_nodes: dict[str, str] = {}
-        if raw_nodes:
-            try:
-                parsed = json.loads(raw_nodes)
-                if isinstance(parsed, dict):
-                    pve_nodes = {
-                        str(k).strip(): str(v).strip()
-                        for k, v in parsed.items()
-                        if str(k).strip() and str(v).strip()
-                    }
-            except (json.JSONDecodeError, TypeError, ValueError) as exc:
-                logger.warning("Failed to parse PVE_NODES_JSON: %s", exc)
-
-        raw_user_ids = os.getenv("TELEGRAM_ALLOWED_USER_IDS", "")
-        allowed_user_ids = frozenset(
-            uid.strip() for uid in raw_user_ids.split(",") if uid.strip().isdigit()
-        )
-        default_known_hosts = str(Path(tempfile.gettempdir()) / "warden_known_hosts")
-
-        return cls(
-            vm_url=os.getenv("VM_URL", "http://127.0.0.1:8428").rstrip("/"),
-            vl_url=os.getenv("VL_URL", "http://127.0.0.1:9428").rstrip("/"),
-            litellm_url=os.getenv("LITELLM_URL", "http://127.0.0.1:4000/v1").rstrip("/"),
-            litellm_api_key=os.getenv("LITELLM_API_KEY", "").strip(),
-            warden_model=os.getenv("WARDEN_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini",
-            decision_api_url=os.getenv("DECISION_API_URL", "https://ai-gateway.vercel.sh/v1").rstrip("/"),
-            ai_gateway_api_key=os.getenv("AI_GATEWAY_API_KEY", "").strip(),
-            decision_model=os.getenv("DECISION_MODEL", "microsoft/decision-1.1").strip() or "microsoft/decision-1.1",
-            decision_safe_threshold=float(os.getenv("DECISION_SAFE_THRESHOLD", "0.70")),
-            decision_action_threshold=float(os.getenv("DECISION_ACTION_THRESHOLD", "0.75")),
-            telegram_bot_token=os.getenv("TELEGRAM_BOT_TOKEN", "").strip(),
-            telegram_chat_id=os.getenv("TELEGRAM_CHAT_ID", "").strip(),
-            telegram_allowed_user_ids=allowed_user_ids,
-            ssh_key_path=os.getenv("SSH_KEY_PATH", "/root/.ssh/id_ed25519"),
-            ssh_known_hosts=os.getenv("SSH_KNOWN_HOSTS", default_known_hosts),
-            pve_nodes=pve_nodes,
-            caddy_node=os.getenv("CADDY_NODE", "").strip(),
-            caddy_vmid=os.getenv("CADDY_VMID", "").strip(),
-            exa_api_key=os.getenv("EXA_API_KEY", "").strip(),
-            cooldown_seconds=int(os.getenv("COOLDOWN_SECONDS", "600")),
-            max_actions_per_hour=int(os.getenv("MAX_ACTIONS_PER_HOUR", "6")),
-            approval_timeout_seconds=float(os.getenv("APPROVAL_TIMEOUT_SECONDS", "300")),
-            alert_dedup_seconds=int(os.getenv("ALERT_DEDUP_SECONDS", "14400")),
-            request_limit=int(os.getenv("AGENT_REQUEST_LIMIT", "50")),
-        )
+        return cls()

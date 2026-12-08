@@ -10,5 +10,7 @@ COPY src ./src
 
 RUN pip install --no-cache-dir .
 
+ENV WARDEN_HOST=0.0.0.0 WARDEN_PORT=8085
+
 EXPOSE 8085
-CMD ["uvicorn", "highfleet_warden.app:app", "--host", "0.0.0.0", "--port", "8085"]
+CMD ["highfleet-warden"]
