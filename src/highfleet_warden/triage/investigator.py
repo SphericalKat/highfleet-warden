@@ -8,7 +8,7 @@ from pydantic_ai import Agent, RunContext
 from highfleet_warden.config import Settings
 from highfleet_warden.infra.llm import build_chat_model
 from highfleet_warden.infra.observability import query_logs, query_metrics
-from highfleet_warden.infra.proxmox import ProxmoxInspector
+from highfleet_warden.infra.proxmox import ProxmoxCluster
 from highfleet_warden.infra.sandbox import run_monty_script
 from highfleet_warden.telemetry import MetricsRegistry
 from highfleet_warden.triage.models import InvestigationDeps, InvestigationReport
@@ -16,9 +16,9 @@ from highfleet_warden.triage.models import InvestigationDeps, InvestigationRepor
 
 def build_investigation_agent(
     settings: Settings,
-    inspector: ProxmoxInspector,
+    cluster: ProxmoxCluster,
     metrics: MetricsRegistry,
-    http_client: httpx.AsyncClient | None = None,
+    http_client: httpx.AsyncClient,
 ) -> Agent[InvestigationDeps, InvestigationReport]:
     nodes_desc = ", ".join(sorted(settings.allowed_nodes)) or "configured Proxmox nodes"
     agent: Agent[InvestigationDeps, InvestigationReport] = Agent(
@@ -55,17 +55,17 @@ def build_investigation_agent(
         metrics.inc("agent_tool_calls_total")
 
         async def _ext_logs(query: str, limit: int = 20) -> str:
-            res = await query_logs(settings.vl_url, query, limit=limit, client=http_client)
+            res = await query_logs(http_client, settings.vl_url, query, limit=limit)
             ctx.deps.collected_evidence.append(f"VictoriaLogs({query}):\n{res[:1200]}")
             return res
 
         async def _ext_metrics(promql: str) -> str:
-            res = await query_metrics(settings.vm_url, promql, client=http_client)
+            res = await query_metrics(http_client, settings.vm_url, promql)
             ctx.deps.collected_evidence.append(f"VictoriaMetrics({promql}):\n{res[:800]}")
             return res
 
         async def _ext_inspect(node: str, vmid: str = "", unit: str = "") -> str:
-            res = await inspector.inspect_node(node=node, vmid=vmid, unit=unit)
+            res = await cluster.inspect_node(node=node, vmid=vmid, unit=unit)
             ctx.deps.collected_evidence.append(f"SSH({node}):\n{res[:1200]}")
             return res
 

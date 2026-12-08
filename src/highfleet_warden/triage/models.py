@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Literal
 
@@ -103,6 +104,28 @@ class RemediationResult(BaseModel):
     error: str = ""
 
 
+@dataclass(frozen=True)
+class AlertSummary:
+    """Transport-neutral view of one triaged alert for chat delivery."""
+
+    alertname: str
+    severity: str
+    node: str
+    target: str
+    headline: str
+    findings: tuple[str, ...]
+    next_step: str
+    investigation_error: str
+    outcome: str
+    outcome_detail: str
+    decision_note: str
+    manual_command: str
+
+
+Notify = Callable[[AlertSummary], Awaitable[str | None]]
+"""Deliver one alert summary; return None on success or an error description."""
+
+
 class AlertTriageRecord(BaseModel):
     """Structured audit record for a triaged firing alert."""
 
@@ -114,6 +137,38 @@ class AlertTriageRecord(BaseModel):
     action: RemediationResult
     notified: bool
     notify_error: str | None
+
+    def to_summary(self) -> AlertSummary:
+        """Flatten this record into the summary a chat transport renders."""
+        alert, report, action = self.alert, self.investigation, self.action
+        decision_note = ""
+        if self.decision is not None:
+            pct = round(self.decision.action_probability * 100)
+            decision_note = f"{self.decision.action}, {pct}%"
+        elif self.decision_error:
+            decision_note = f"decision error: {self.decision_error[:120]}"
+        if action.status == "executed":
+            outcome_detail = f"{action.action} on {action.node}/{action.target}"
+        else:
+            outcome_detail = action.reason or action.error or action.status
+        return AlertSummary(
+            alertname=alert.alertname,
+            severity=alert.severity,
+            node=alert.node,
+            target=alert.vmid or alert.unit or alert.node or alert.instance,
+            headline=report.headline if report else alert.summary,
+            findings=tuple(f.strip() for f in report.key_findings[:4] if f.strip())
+            if report
+            else (),
+            next_step=report.next_step if report else "",
+            investigation_error="" if report else (self.agent_error or "")[:240],
+            outcome=action.status,
+            outcome_detail=outcome_detail,
+            decision_note=decision_note,
+            manual_command=report.manual_command
+            if report and action.status != "executed"
+            else "",
+        )
 
 
 @dataclass

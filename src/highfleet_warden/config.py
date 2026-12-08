@@ -10,18 +10,6 @@ from typing import Annotated
 from pydantic import Field, ValidationInfo, computed_field, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
-BLOCKED_SYSTEMD_UNITS: frozenset[str] = frozenset(
-    {
-        "ssh",
-        "sshd",
-        "networking",
-        "ifupdown2",
-        "corosync",
-        "pve-cluster",
-        "systemd-journald",
-    }
-)
-
 ALLOWED_ACTIONS: tuple[str, ...] = (
     "restart_systemd_unit",
     "restart_lxc_service",

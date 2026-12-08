@@ -11,9 +11,8 @@ from pydantic_ai.usage import UsageLimits
 
 from highfleet_warden.config import Settings
 from highfleet_warden.infra.llm import build_chat_model
-from highfleet_warden.infra.proxmox import ProxmoxInspector
+from highfleet_warden.infra.proxmox import ProxmoxCluster
 from highfleet_warden.infra.sandbox import run_monty_script
-from highfleet_warden.infra.ssh import SSHClient
 from highfleet_warden.operator.models import (
     ApproveCallback,
     OperatorDeps,
@@ -32,13 +31,12 @@ class Operator:
         self,
         *,
         settings: Settings,
-        ssh: SSHClient,
-        inspector: ProxmoxInspector,
+        cluster: ProxmoxCluster,
         metrics: MetricsRegistry,
-        http_client: httpx.AsyncClient | None = None,
+        http_client: httpx.AsyncClient,
     ) -> None:
         self._settings = settings
-        toolbox = OperatorToolbox(settings, ssh, inspector, http_client=http_client)
+        toolbox = OperatorToolbox(settings, cluster, http_client)
         model = build_chat_model(settings)
         nodes_desc = ", ".join(sorted(settings.allowed_nodes)) or "configured Proxmox nodes"
 

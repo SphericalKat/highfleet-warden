@@ -6,13 +6,13 @@ import contextlib
 from collections.abc import AsyncGenerator
 
 import httpx
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import PlainTextResponse
 
 from highfleet_warden import __version__
 from highfleet_warden.config import Settings
-from highfleet_warden.infra.proxmox import ProxmoxInspector
-from highfleet_warden.infra.ssh import SSHClient
+from highfleet_warden.infra.proxmox import ProxmoxCluster
+from highfleet_warden.infra.ssh import SSHShell
 from highfleet_warden.operator import Operator
 from highfleet_warden.schemas import HealthResponse, WebhookPayload, WebhookResponse
 from highfleet_warden.telegram_bot import TelegramRuntime
@@ -22,37 +22,33 @@ from highfleet_warden.triage import AlertTriager
 configure_telemetry()
 settings = Settings.from_env()
 metrics = MetricsRegistry()
-http_client = httpx.AsyncClient()
-ssh = SSHClient(settings)
-inspector = ProxmoxInspector(settings, ssh)
-
-operator = Operator(
-    settings=settings,
-    ssh=ssh,
-    inspector=inspector,
-    metrics=metrics,
-    http_client=http_client,
-)
-telegram = TelegramRuntime(settings=settings, metrics=metrics, run_operator=operator.run)
-triager = AlertTriager(
-    settings=settings,
-    metrics=metrics,
-    ssh=ssh,
-    inspector=inspector,
-    notify_alert=telegram.send_alert,
-    http_client=http_client,
-)
+cluster = ProxmoxCluster(settings, SSHShell(settings))
 
 
 @contextlib.asynccontextmanager
-async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
-    """Run Telegram polling and cleanly drain triage tasks and shared HTTP connections on shutdown."""
-    async with telegram.running():
-        try:
-            yield
-        finally:
-            await triager.shutdown()
-            await http_client.aclose()
+async def lifespan(app_: FastAPI) -> AsyncGenerator[None, None]:
+    """Own the shared HTTP client, run Telegram polling, and drain triage on shutdown."""
+    async with httpx.AsyncClient(timeout=15.0) as http_client:
+        operator = Operator(
+            settings=settings,
+            cluster=cluster,
+            metrics=metrics,
+            http_client=http_client,
+        )
+        telegram = TelegramRuntime(settings=settings, metrics=metrics, run_operator=operator.run)
+        triager = AlertTriager(
+            settings=settings,
+            metrics=metrics,
+            cluster=cluster,
+            notify=telegram.send_alert,
+            http_client=http_client,
+        )
+        app_.state.triager = triager
+        async with telegram.running():
+            try:
+                yield
+            finally:
+                await triager.shutdown()
 
 
 app = FastAPI(title="highfleet-warden", version=__version__, lifespan=lifespan)
@@ -69,5 +65,6 @@ async def metrics_endpoint() -> str:
 
 
 @app.post("/webhook")
-async def webhook(payload: WebhookPayload) -> WebhookResponse:
+async def webhook(payload: WebhookPayload, request: Request) -> WebhookResponse:
+    triager: AlertTriager = request.app.state.triager
     return triager.handle_webhook(payload)
