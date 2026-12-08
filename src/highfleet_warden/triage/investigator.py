@@ -18,7 +18,7 @@ def build_investigation_agent(
     settings: Settings,
     cluster: ProxmoxCluster,
     metrics: MetricsRegistry,
-    http_client: httpx.AsyncClient | None = None,
+    http_client: httpx.AsyncClient,
 ) -> Agent[InvestigationDeps, InvestigationReport]:
     nodes_desc = ", ".join(sorted(settings.allowed_nodes)) or "configured Proxmox nodes"
     agent: Agent[InvestigationDeps, InvestigationReport] = Agent(
@@ -55,12 +55,12 @@ def build_investigation_agent(
         metrics.inc("agent_tool_calls_total")
 
         async def _ext_logs(query: str, limit: int = 20) -> str:
-            res = await query_logs(settings.vl_url, query, limit=limit, client=http_client)
+            res = await query_logs(http_client, settings.vl_url, query, limit=limit)
             ctx.deps.collected_evidence.append(f"VictoriaLogs({query}):\n{res[:1200]}")
             return res
 
         async def _ext_metrics(promql: str) -> str:
-            res = await query_metrics(settings.vm_url, promql, client=http_client)
+            res = await query_metrics(http_client, settings.vm_url, promql)
             ctx.deps.collected_evidence.append(f"VictoriaMetrics({promql}):\n{res[:800]}")
             return res
 

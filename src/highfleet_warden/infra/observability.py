@@ -2,27 +2,22 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
-
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
 
 async def query_logs(
+    client: httpx.AsyncClient,
     vl_url: str,
     logsql: str,
     limit: int = 20,
-    *,
-    client: httpx.AsyncClient | None = None,
 ) -> str:
     try:
-        async with _http_client(client) as http:
-            resp = await http.post(
-                f"{vl_url}/select/logsql/query",
-                data={"query": logsql, "limit": str(min(max(int(limit), 1), 50))},
-            )
-            resp.raise_for_status()
+        resp = await client.post(
+            f"{vl_url}/select/logsql/query",
+            data={"query": logsql, "limit": str(min(max(int(limit), 1), 50))},
+        )
+        resp.raise_for_status()
         lines: list[str] = []
         for raw_line in resp.text.splitlines():
             line = raw_line.strip()
@@ -41,33 +36,22 @@ async def query_logs(
 
 
 async def query_metrics(
+    client: httpx.AsyncClient,
     vm_url: str,
     promql: str,
-    *,
-    client: httpx.AsyncClient | None = None,
 ) -> str:
     try:
-        async with _http_client(client) as http:
-            resp = await http.get(
-                f"{vm_url}/api/v1/query",
-                params={"query": promql},
-            )
-            resp.raise_for_status()
+        resp = await client.get(
+            f"{vm_url}/api/v1/query",
+            params={"query": promql},
+        )
+        resp.raise_for_status()
         series = _MetricsResponse.model_validate(resp.json()).data.result
         if not series:
             return "(no series returned)"
         return "\n".join(f"{item.metric} = {item.value[1]}" for item in series[:15])
     except (httpx.HTTPError, ValueError) as exc:
         return f"(VictoriaMetrics query failed: {exc})"
-
-
-@asynccontextmanager
-async def _http_client(client: httpx.AsyncClient | None) -> AsyncGenerator[httpx.AsyncClient]:
-    if client is not None:
-        yield client
-        return
-    async with httpx.AsyncClient(timeout=8.0) as owned:
-        yield owned
 
 
 class _LogEntry(BaseModel):
