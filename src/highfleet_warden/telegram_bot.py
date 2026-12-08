@@ -7,10 +7,12 @@ import contextlib
 import html
 import re
 import secrets
+import time
 from collections.abc import AsyncGenerator, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from pydantic_ai.messages import ModelMessage
 from telegram import (
     CallbackQuery,
     InlineKeyboardButton,
@@ -35,15 +37,24 @@ from highfleet_warden.infra.messaging import SendResult
 from highfleet_warden.operator.models import (
     ApprovalDecision,
     ApproveCallback,
-    ChatTurn,
     OperatorReply,
+    OperatorRunResult,
     ToolCallback,
 )
 from highfleet_warden.telemetry import MetricsRegistry, log_json
+from highfleet_warden.triage.models import (
+    AlertTriageRecord,
+    DecisionResult,
+    FiringAlert,
+    InvestigationReport,
+    RemediationResult,
+)
 
 _NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 _MAX_MESSAGE_CHARS = 3900
 _MAX_PREVIEW_CHARS = 2600
+_CHAT_HISTORY_LIMIT = 12
+_CHAT_IDLE_SECONDS = 24 * 60 * 60
 _TAG_RE = re.compile(r"<(/?)([a-zA-Z][a-zA-Z0-9]*)[^>]*>")
 
 
@@ -63,10 +74,10 @@ class OperatorRunner(Protocol):
         self,
         prompt: str,
         *,
-        history: Sequence[ChatTurn] = (),
+        message_history: Sequence[ModelMessage] = (),
         on_tool: ToolCallback | None = None,
         approve: ApproveCallback | None = None,
-    ) -> OperatorReply: ...
+    ) -> OperatorRunResult: ...
 
 
 class TelegramRuntime:
@@ -83,7 +94,8 @@ class TelegramRuntime:
         self._metrics = metrics
         self._run_operator = run_operator
         self._pending_approvals: dict[str, _PendingApproval] = {}
-        self._chat_history: dict[int, list[ChatTurn]] = {}
+        self._chat_history: dict[int, list[ModelMessage]] = {}
+        self._chat_last_active: dict[int, float] = {}
         self._chat_locks: dict[int, asyncio.Lock] = {}
         self._app: Application[Any, Any, Any, Any, Any, Any] | None = None
 
@@ -102,7 +114,7 @@ class TelegramRuntime:
             self._app = app
 
     @contextlib.asynccontextmanager
-    async def running(self) -> AsyncGenerator[None, None]:
+    async def running(self, _app: object = None) -> AsyncGenerator[None, None]:
         """Start and cleanly shut down python-telegram-bot polling inside an async lifespan."""
         if self._app is None:
             yield
@@ -141,6 +153,10 @@ class TelegramRuntime:
             return SendResult(ok=False, error=str(exc))
         self._metrics.inc("telegram_sent_total")
         return SendResult(ok=True, message_id=sent.message_id)
+
+    async def send_alert(self, record: AlertTriageRecord) -> SendResult:
+        """Render a triage record and deliver it to the configured operator chat."""
+        return await self.send_message(format_alert_message(record))
 
     async def _start(self) -> bool:
         """Initialize and start polling, degrading gracefully when Telegram is unavailable."""
@@ -235,6 +251,8 @@ class TelegramRuntime:
             log_json("telegram_unauthorized", user_id=user_id, chat_id=chat_id)
             return
 
+        self._prune_idle_chats()
+        self._chat_last_active[chat_id] = time.monotonic()
         self._metrics.inc("telegram_commands_total")
         await self._send_typing(chat_id)
         async with self._chat_lock(chat_id):
@@ -267,9 +285,9 @@ class TelegramRuntime:
             return await self._request_approval(chat_id, user_id, title, target, preview)
 
         try:
-            reply = await run_operator(
+            result = await run_operator(
                 text,
-                history=tuple(history),
+                message_history=tuple(history),
                 on_tool=_on_tool,
                 approve=_approve,
             )
@@ -282,15 +300,14 @@ class TelegramRuntime:
             return
 
         await self._finalize_progress(chat_id, progress_msg_id, tool_steps)
-        history.append(ChatTurn(role="user", content=text[:500]))
-        history.append(ChatTurn(role="assistant", content=reply.headline[:500]))
-        del history[:-10]
-        await self.send_message(format_operator_reply(reply), chat_id=chat_id)
+        history.extend(result.new_messages)
+        del history[:-_CHAT_HISTORY_LIMIT]
+        await self.send_message(format_operator_reply(result.reply), chat_id=chat_id)
         log_json(
             "telegram_command_handled",
             user_id=user_id,
             text=text[:200],
-            headline=reply.headline,
+            headline=result.reply.headline,
         )
 
     async def _on_callback_query(self, update: Update, _context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -458,6 +475,19 @@ class TelegramRuntime:
             self._chat_locks[chat_id] = lock
         return lock
 
+    def _prune_idle_chats(self) -> None:
+        """Drop history, idle locks, and activity stamps for chats older than the TTL."""
+        now = time.monotonic()
+        for chat_id, last_active in list(self._chat_last_active.items()):
+            if now - last_active <= _CHAT_IDLE_SECONDS:
+                continue
+            lock = self._chat_locks.get(chat_id)
+            if lock is not None and lock.locked():
+                continue
+            self._chat_history.pop(chat_id, None)
+            self._chat_locks.pop(chat_id, None)
+            self._chat_last_active.pop(chat_id, None)
+
 
 def format_operator_reply(reply: OperatorReply) -> str:
     blocks = [f"<b>{html.escape(reply.headline)}</b>"]
@@ -465,6 +495,72 @@ def format_operator_reply(reply: OperatorReply) -> str:
     if bullets:
         blocks.append("\n".join(bullets))
     return _truncate_html("\n\n".join(blocks))
+
+
+def format_alert_message(record: AlertTriageRecord) -> str:
+    """Render one triage record as Telegram-safe HTML."""
+    alert = record.alert
+    esc = html.escape
+    badge = {"critical": "🔴", "warning": "🟡", "info": "🟢"}.get(alert.severity.lower(), "⚪")
+    target = alert.vmid or alert.unit or alert.node or alert.instance
+    header = f"{badge} <b>{esc(alert.alertname)}</b>"
+    if alert.node:
+        suffix = f" / {esc(target)}" if target and target != alert.node else ""
+        header += f"  ({esc(alert.node)}{suffix})"
+
+    blocks: list[str] = [header]
+    blocks.extend(_format_investigation_blocks(alert, record.investigation, record.agent_error))
+    blocks.append(_format_status_block(record.decision, record.decision_error, record.action))
+
+    if record.action.status != "executed" and record.investigation and record.investigation.manual_command:
+        blocks.append(f"<b>Command</b>\n<pre>{esc(record.investigation.manual_command)}</pre>")
+
+    return "\n\n".join(blocks)
+
+
+def _format_investigation_blocks(
+    alert: FiringAlert,
+    report: InvestigationReport | None,
+    agent_error: str | None,
+) -> list[str]:
+    esc = html.escape
+    if report:
+        blocks = [esc(report.headline)]
+        bullets = [f"• {esc(b.strip())}" for b in report.key_findings[:4] if b.strip()]
+        if bullets:
+            blocks.append("<b>Findings</b>\n" + "\n".join(bullets))
+        if report.next_step:
+            blocks.append(f"<b>Next step</b>\n{esc(report.next_step)}")
+        return blocks
+    if agent_error:
+        return [f"<b>Investigation failed</b>\n{esc(agent_error[:240])}"]
+    if alert.summary:
+        return [esc(alert.summary)]
+    return []
+
+
+def _format_status_block(
+    decision: DecisionResult | None,
+    decision_error: str | None,
+    action_result: RemediationResult,
+) -> str:
+    esc = html.escape
+    decision_note = ""
+    if decision:
+        pct = round(decision.action_probability * 100)
+        decision_note = f" (<code>{esc(decision.action)}</code>, {pct}%)"
+    elif decision_error:
+        decision_note = f" (decision error: {esc(decision_error[:120])})"
+
+    if action_result.status == "executed":
+        return (
+            f"<b>Auto-fixed</b>\nRan <code>{esc(action_result.action)}</code> "
+            f"on <code>{esc(action_result.node)}/{esc(action_result.target)}</code>"
+        )
+    if action_result.status == "manual_required":
+        return f"<b>Status</b>\nNo automated action taken{decision_note}"
+    reason = action_result.reason or action_result.error or action_result.status
+    return f"<b>Status</b>\n{esc(action_result.status)}: {esc(reason)}{decision_note}"
 
 
 def _format_tool_bullets(tool_steps: list[str]) -> str:

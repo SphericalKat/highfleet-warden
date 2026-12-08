@@ -4,20 +4,21 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
+import httpx
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.models.openai import OpenAIChatModel
-from pydantic_ai.providers.openai import OpenAIProvider
+from pydantic_ai.messages import ModelMessage
 from pydantic_ai.usage import UsageLimits
 
 from highfleet_warden.config import Settings
+from highfleet_warden.infra.llm import build_chat_model
 from highfleet_warden.infra.observability import ProxmoxInspector
 from highfleet_warden.infra.sandbox import run_monty_script
 from highfleet_warden.infra.ssh import SSHClient
 from highfleet_warden.operator.models import (
     ApproveCallback,
-    ChatTurn,
     OperatorDeps,
     OperatorReply,
+    OperatorRunResult,
     ToolCallback,
 )
 from highfleet_warden.operator.toolbox import OperatorToolbox
@@ -34,14 +35,11 @@ class Operator:
         ssh: SSHClient,
         inspector: ProxmoxInspector,
         metrics: MetricsRegistry,
+        http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self._settings = settings
-        toolbox = OperatorToolbox(settings, ssh, inspector)
-        provider = OpenAIProvider(
-            base_url=settings.litellm_url,
-            api_key=settings.litellm_api_key or "not-set",
-        )
-        model = OpenAIChatModel(settings.warden_model, provider=provider)
+        toolbox = OperatorToolbox(settings, ssh, inspector, http_client=http_client)
+        model = build_chat_model(settings)
         nodes_desc = ", ".join(sorted(settings.allowed_nodes)) or "configured Proxmox nodes"
 
         agent: Agent[OperatorDeps, OperatorReply] = Agent(
@@ -85,22 +83,15 @@ class Operator:
         self,
         prompt: str,
         *,
-        history: Sequence[ChatTurn] = (),
+        message_history: Sequence[ModelMessage] = (),
         on_tool: ToolCallback | None = None,
         approve: ApproveCallback | None = None,
-    ) -> OperatorReply:
-        history_text = ""
-        if history:
-            recent = history[-6:]
-            history_text = (
-                "Recent conversation:\n"
-                + "\n".join(f"{turn.role}: {turn.content}" for turn in recent)
-                + "\n\n"
-            )
-        full_prompt = f"{history_text}User request: {prompt}"
+    ) -> OperatorRunResult:
+        """Run one operator turn, threading native PydanticAI message history through the agent."""
         res = await self._agent.run(
-            full_prompt,
+            prompt,
             deps=OperatorDeps(on_tool=on_tool, approve=approve),
+            message_history=list(message_history),
             usage_limits=UsageLimits(request_limit=self._settings.request_limit),
         )
-        return res.output
+        return OperatorRunResult(reply=res.output, new_messages=list(res.new_messages()))

@@ -14,6 +14,7 @@ from functools import partial
 from typing import Any
 
 import httpx
+from pydantic import BaseModel, Field
 
 from highfleet_warden.config import Settings
 from highfleet_warden.infra.observability import ProxmoxInspector, query_logs, query_metrics
@@ -30,6 +31,25 @@ class _TargetCheck:
     error: str = ""
 
 
+class _ExaContentItem(BaseModel):
+    """One content block in an Exa MCP tool result."""
+
+    type: str = ""
+    text: str = ""
+
+
+class _ExaResult(BaseModel):
+    """Result object returned by the Exa MCP `web_search_exa` tool."""
+
+    content: list[_ExaContentItem] = Field(default_factory=list)
+
+
+class _ExaEnvelope(BaseModel):
+    """JSON-RPC payload carrying an Exa MCP tool result."""
+
+    result: _ExaResult | None = None
+
+
 class OperatorToolbox:
     """Cohesive set of Proxmox, file, search, web, and approval-gated tools for the operator sandbox."""
 
@@ -38,34 +58,42 @@ class OperatorToolbox:
         settings: Settings,
         ssh: SSHClient,
         inspector: ProxmoxInspector,
+        http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self._settings = settings
         self._ssh = ssh
         self._inspector = inspector
+        self._http_client = http_client
         self._actions = ProxmoxActions(settings, ssh)
 
     def build_lookup(self, deps: OperatorDeps) -> dict[str, Callable[..., Any]]:
         raw: dict[str, Callable[..., Awaitable[str]]] = {
             "inspect_proxmox_node": self._inspector.inspect_node,
             "list_guests": self._inspector.list_guests,
-            "query_victorialogs": partial(query_logs, self._settings.vl_url),
-            "query_victoriametrics": partial(query_metrics, self._settings.vm_url),
+            "query_victorialogs": partial(query_logs, self._settings.vl_url, client=self._http_client),
+            "query_victoriametrics": partial(
+                query_metrics, self._settings.vm_url, client=self._http_client
+            ),
             "read_file": self.read_file,
             "list_dir": self.list_dir,
             "find_files": self.find_files,
             "grep_search": self.grep_search,
             "write_file": partial(self.write_file, deps),
             "edit_file": partial(self.edit_file, deps),
-            "search_web": partial(search_web, self._settings.exa_mcp_url),
-            "fetch_url": fetch_url,
-            "restart_systemd_unit": self.restart_systemd_unit,
-            "restart_lxc_service": self.restart_lxc_service,
-            "restart_lxc_docker_container": self.restart_lxc_docker_container,
-            "start_guest": partial(self.guest_power, verb="start"),
-            "stop_guest": partial(self.guest_power, verb="stop"),
-            "restart_guest": partial(self.guest_power, verb="reboot"),
-            "reload_caddy": self.reload_caddy,
-            "clear_journal_vacuum": self.vacuum_journal,
+            "search_web": partial(
+                search_web, self._settings.exa_mcp_url, client=self._http_client
+            ),
+            "fetch_url": partial(fetch_url, client=self._http_client),
+            "restart_systemd_unit": self._action_tool(self._actions.restart_systemd_unit),
+            "restart_lxc_service": self._action_tool(self._actions.restart_lxc_service),
+            "restart_lxc_docker_container": self._action_tool(
+                self._actions.restart_lxc_docker_container
+            ),
+            "start_guest": self._action_tool(partial(self._actions.power_guest, verb="start")),
+            "stop_guest": self._action_tool(partial(self._actions.power_guest, verb="stop")),
+            "restart_guest": self._action_tool(partial(self._actions.power_guest, verb="reboot")),
+            "reload_caddy": self._action_tool(self._actions.reload_caddy),
+            "clear_journal_vacuum": self._action_tool(self._actions.vacuum_journal),
             "run_bash": partial(self.run_bash, deps),
         }
         return {name: self._tracked(deps, name, fn) for name, fn in raw.items()}
@@ -163,10 +191,9 @@ class OperatorToolbox:
         if not decision.approved:
             return decision.reason
 
-        cmd = f'mkdir -p "$(dirname {shlex.quote(p)})" && cat > {shlex.quote(p)}'
         res = await self._ssh.run_target(
             node_s,
-            cmd,
+            _atomic_write_command(p),
             vmid=vmid_s,
             options=SSHExecOptions(timeout_seconds=20.0, stdin_bytes=data.encode("utf-8")),
         )
@@ -222,7 +249,7 @@ class OperatorToolbox:
 
         write_res = await self._ssh.run_target(
             node_s,
-            f"cat > {shlex.quote(p)}",
+            _atomic_write_command(p),
             vmid=vmid_s,
             options=SSHExecOptions(timeout_seconds=20.0, stdin_bytes=updated.encode("utf-8")),
         )
@@ -231,29 +258,6 @@ class OperatorToolbox:
             if write_res.returncode == 0
             else f"failed (rc={write_res.returncode}): {write_res.stderr or write_res.stdout}"
         )
-
-    async def restart_systemd_unit(self, node: str, unit: str) -> str:
-        return _render_outcome(await self._actions.restart_systemd_unit(node, unit))
-
-    async def restart_lxc_service(self, node: str, vmid: str, unit: str) -> str:
-        return _render_outcome(await self._actions.restart_lxc_service(node, vmid, unit))
-
-    async def restart_lxc_docker_container(self, node: str, vmid: str, container: str) -> str:
-        return _render_outcome(
-            await self._actions.restart_lxc_docker_container(node, vmid, container)
-        )
-
-    async def guest_power(self, node: str, vmid: str, verb: str) -> str:
-        return _render_outcome(await self._actions.power_guest(node, vmid, verb))
-
-    async def reload_caddy(self) -> str:
-        return _render_outcome(await self._actions.reload_caddy())
-
-    async def vacuum_journal(self, node: str) -> str:
-        outcome = await self._actions.vacuum_journal(node)
-        if outcome.status == "executed":
-            return outcome.stdout or "ok"
-        return _render_outcome(outcome)
 
     async def run_bash(
         self,
@@ -307,6 +311,19 @@ class OperatorToolbox:
             return _TargetCheck(node_s, vmid_s, f"blocked: invalid vmid '{vmid_s}'")
         return _TargetCheck(node_s, vmid_s)
 
+    def _action_tool(
+        self, action: Callable[..., Awaitable[ActionOutcome]]
+    ) -> Callable[..., Awaitable[str]]:
+        async def _run(*args: object, **kwargs: object) -> str:
+            outcome = await action(*args, **kwargs)
+            if outcome.status == "executed":
+                return outcome.stdout or "ok"
+            if outcome.status == "blocked":
+                return f"blocked: {outcome.reason}"
+            return f"failed (rc={outcome.returncode}): {outcome.stderr or outcome.stdout}"
+
+        return _run
+
     def _tracked(
         self,
         deps: OperatorDeps,
@@ -324,61 +341,62 @@ class OperatorToolbox:
         return _wrapper
 
 
-async def fetch_url(url: str, max_chars: int = 8000) -> str:
+def _atomic_write_command(path: str) -> str:
+    """Build a shell command that writes stdin to a temp file and renames it into place."""
+    quoted = shlex.quote(path)
+    directory = f'"$(dirname {quoted})"'
+    return " && ".join(
+        [
+            f"mkdir -p {directory}",
+            f'tmp="$(mktemp {directory}/.warden.XXXXXX)"',
+            """trap 'rm -f "$tmp"' EXIT""",
+            'cat > "$tmp"',
+            f'mv -f "$tmp" {quoted}',
+        ]
+    )
+
+
+async def fetch_url(
+    url: str, max_chars: int = 8000, *, client: httpx.AsyncClient | None = None
+) -> str:
     target = str(url).strip()
     if not target.startswith(("http://", "https://")):
         return "error: url must start with http:// or https://"
     limit = max(500, min(int(max_chars), 12000))
     try:
+        if client is not None:
+            return _page_text(await client.get(target), limit)
         async with httpx.AsyncClient(
             timeout=12.0,
             follow_redirects=True,
             headers={"User-Agent": "Mozilla/5.0 (compatible; highfleet-warden/0.1)"},
-        ) as client:
-            resp = await client.get(target)
-            resp.raise_for_status()
-            ctype = resp.headers.get("content-type", "").lower()
-            text = resp.text
-            if "html" in ctype:
-                text = re.sub(r"(?is)<(script|style|noscript).*?>.*?</\1>", " ", text)
-                text = re.sub(r"(?s)<[^>]+>", " ", text)
-                text = html.unescape(text)
-                text = text.replace("\r", "\n")
-                text = re.sub(r"[ \t]+", " ", text)
-                text = re.sub(r"\n\s*\n+", "\n\n", text)
-            return text.strip()[:limit] or "(empty response)"
+        ) as owned:
+            return _page_text(await owned.get(target), limit)
     except (httpx.HTTPError, ValueError) as exc:
         return f"(fetch_url failed: {exc})"
 
 
-async def search_web(exa_mcp_url: str, query: str, max_results: int = 5) -> str:
+async def search_web(
+    exa_mcp_url: str,
+    query: str,
+    max_results: int = 5,
+    *,
+    client: httpx.AsyncClient | None = None,
+) -> str:
     q = str(query).strip()
     if not q:
         return "error: empty search query"
     limit = max(1, min(int(max_results), 8))
     try:
-        async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
-            resp = await client.post(
-                exa_mcp_url,
-                headers={
-                    "Accept": "application/json, text/event-stream",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "web_search_exa",
-                        "arguments": {"query": q, "numResults": limit},
-                    },
-                },
-            )
-            resp.raise_for_status()
-            body = resp.text
+        if client is not None:
+            resp = await _post_exa_search(client, exa_mcp_url, q, limit)
+        else:
+            async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as owned:
+                resp = await _post_exa_search(owned, exa_mcp_url, q, limit)
 
-        payloads: list[dict[str, Any]] = []
+        body = resp.text
         ctype = resp.headers.get("content-type", "").lower()
+        payloads: list[object] = []
         if "text/event-stream" in ctype or body.lstrip().startswith("event:"):
             for line in body.splitlines():
                 if line.startswith("data: "):
@@ -386,22 +404,56 @@ async def search_web(exa_mcp_url: str, query: str, max_results: int = 5) -> str:
                         payloads.append(json.loads(line[6:]))
         else:
             with contextlib.suppress(json.JSONDecodeError):
-                payloads.append(resp.json())
+                payloads.append(json.loads(body))
 
-        texts = [
-            str(item["text"])
-            for payload in payloads
-            for item in payload.get("result", {}).get("content", [])
-            if isinstance(item, dict) and item.get("type") == "text" and item.get("text")
-        ]
+        texts: list[str] = []
+        for payload in payloads:
+            with contextlib.suppress(ValueError):
+                envelope = _ExaEnvelope.model_validate(payload)
+                if envelope.result is None:
+                    continue
+                texts.extend(
+                    item.text
+                    for item in envelope.result.content
+                    if item.type == "text" and item.text
+                )
         return ("\n\n".join(texts).strip() or "(no search results)")[:6000]
     except (httpx.HTTPError, ValueError) as exc:
         return f"(search_web failed: {exc})"
 
 
-def _render_outcome(outcome: ActionOutcome) -> str:
-    if outcome.status == "executed":
-        return "ok"
-    if outcome.status == "blocked":
-        return f"blocked: {outcome.reason}"
-    return f"failed (rc={outcome.returncode}): {outcome.stderr or outcome.stdout}"
+async def _post_exa_search(
+    client: httpx.AsyncClient, exa_mcp_url: str, query: str, limit: int
+) -> httpx.Response:
+    resp = await client.post(
+        exa_mcp_url,
+        headers={
+            "Accept": "application/json, text/event-stream",
+            "Content-Type": "application/json",
+        },
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "web_search_exa",
+                "arguments": {"query": query, "numResults": limit},
+            },
+        },
+    )
+    resp.raise_for_status()
+    return resp
+
+
+def _page_text(resp: httpx.Response, limit: int) -> str:
+    resp.raise_for_status()
+    ctype = resp.headers.get("content-type", "").lower()
+    text = resp.text
+    if "html" in ctype:
+        text = re.sub(r"(?is)<(script|style|noscript).*?>.*?</\1>", " ", text)
+        text = re.sub(r"(?s)<[^>]+>", " ", text)
+        text = html.unescape(text)
+        text = text.replace("\r", "\n")
+        text = re.sub(r"[ \t]+", " ", text)
+        text = re.sub(r"\n\s*\n+", "\n\n", text)
+    return text.strip()[:limit] or "(empty response)"

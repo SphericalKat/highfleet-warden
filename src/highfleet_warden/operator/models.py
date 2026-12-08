@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 from pydantic import BaseModel, Field
+from pydantic_ai.messages import ModelMessage
 
 ToolCallback = Callable[[str], Awaitable[None]]
 
@@ -21,14 +22,6 @@ class ApprovalDecision:
 ApproveCallback = Callable[[str, str, str], Awaitable[ApprovalDecision]]
 
 
-@dataclass(frozen=True)
-class ChatTurn:
-    """Single message in an operator conversation history."""
-
-    role: str
-    content: str
-
-
 class OperatorReply(BaseModel):
     """Concise, scannable reply from the interactive SRE operator agent."""
 
@@ -39,6 +32,14 @@ class OperatorReply(BaseModel):
         default_factory=list,
         description="Up to 5 short scannable bullet points (under 18 words each). No walls of text, no em dashes.",
     )
+
+
+@dataclass(frozen=True)
+class OperatorRunResult:
+    """Agent reply plus the native PydanticAI messages produced by one run."""
+
+    reply: OperatorReply
+    new_messages: list[ModelMessage]
 
 
 @dataclass

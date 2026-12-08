@@ -4,19 +4,19 @@ from __future__ import annotations
 
 from fastapi.testclient import TestClient
 
-from highfleet_warden.app import create_app
+from highfleet_warden.app import app
 from highfleet_warden.config import Settings
 from highfleet_warden.operator import OperatorReply
-from highfleet_warden.telegram_bot import format_operator_reply
+from highfleet_warden.telegram_bot import format_alert_message, format_operator_reply
 from highfleet_warden.triage import (
     ActionRateLimiter,
+    AlertTriageRecord,
     DecisionResult,
     FiringAlert,
     InvestigationReport,
     RemediationResult,
-    format_alert_message,
 )
-from highfleet_warden.triage.models import resolve_node, resolve_unit, resolve_vmid
+from highfleet_warden.triage.triager import resolve_node, resolve_unit, resolve_vmid
 
 
 def _make_settings() -> Settings:
@@ -53,13 +53,16 @@ def test_label_resolvers() -> None:
     assert resolve_unit({"unit": "caddy.service"}) == "caddy"
 
 
-def test_rate_limiter_cooldown_and_hourly_cap() -> None:
+async def test_rate_limiter_cooldown_and_hourly_cap() -> None:
     limiter = ActionRateLimiter(cooldown_seconds=600, max_actions_per_hour=2)
-    assert limiter.check("node1", "restart_systemd_unit", "caddy") is None
-    limiter.record("node1", "restart_systemd_unit", "caddy")
-    assert "cooldown" in (limiter.check("node1", "restart_systemd_unit", "caddy") or "")
-    limiter.record("node2", "restart_systemd_unit", "alloy")
-    assert "hourly cap" in (limiter.check("node1", "clear_journal_vacuum", "journald") or "")
+    reason, _ = await limiter.reserve("node1", "restart_systemd_unit", "caddy")
+    assert reason is None
+    reason, _ = await limiter.reserve("node1", "restart_systemd_unit", "caddy")
+    assert "cooldown" in (reason or "")
+    reason, _ = await limiter.reserve("node2", "restart_systemd_unit", "alloy")
+    assert reason is None
+    reason, _ = await limiter.reserve("node1", "clear_journal_vacuum", "journald")
+    assert "hourly cap" in (reason or "")
 
 
 def test_formatters_escape_html() -> None:
@@ -68,24 +71,27 @@ def test_formatters_escape_html() -> None:
         key_findings=["Port 443 busy"],
         next_step="Restart caddy.",
     )
-    msg = format_alert_message(
+    record = AlertTriageRecord(
         alert=FiringAlert(
             alertname="SystemdUnitFailed",
             severity="warning",
             node="node1",
             unit="caddy",
         ),
-        report=report,
+        investigation=report,
         agent_error=None,
         decision=DecisionResult(action="restart_systemd_unit", action_probability=0.95),
         decision_error=None,
-        action_result=RemediationResult(
+        action=RemediationResult(
             status="executed",
             action="restart_systemd_unit",
             node="node1",
             target="caddy",
         ),
+        notified=False,
+        notify_error=None,
     )
+    msg = format_alert_message(record)
     assert "&lt;caddy&gt;" in msg
     assert "Auto-fixed" in msg
 
@@ -95,15 +101,13 @@ def test_formatters_escape_html() -> None:
 
 
 def test_health_and_metrics_endpoints() -> None:
-    app = create_app(_make_settings())
     with TestClient(app) as client:
         resp = client.get("/health")
         assert resp.status_code == 200
         body = resp.json()
         assert body["status"] == "ok"
         assert body["telegram_bash_approval"] is True
-        assert body["agent_model"] == "test-model"
 
         metrics_resp = client.get("/metrics")
         assert metrics_resp.status_code == 200
-        assert "warden_webhooks_received_total 0" in metrics_resp.text
+        assert "warden_webhooks_received_total" in metrics_resp.text

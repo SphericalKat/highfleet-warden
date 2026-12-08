@@ -3,8 +3,8 @@
 from highfleet_warden.operator.models import (
     ApprovalDecision,
     ApproveCallback,
-    ChatTurn,
     OperatorReply,
+    OperatorRunResult,
     ToolCallback,
 )
 from highfleet_warden.operator.operator import Operator
@@ -12,8 +12,8 @@ from highfleet_warden.operator.operator import Operator
 __all__ = [
     "ApprovalDecision",
     "ApproveCallback",
-    "ChatTurn",
     "Operator",
     "OperatorReply",
+    "OperatorRunResult",
     "ToolCallback",
 ]
