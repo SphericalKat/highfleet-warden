@@ -8,14 +8,14 @@ from pydantic_ai.providers.openai import OpenAIProvider
 
 from highfleet_warden.config import Settings
 from highfleet_warden.models import InvestigationDeps, InvestigationReport
-from highfleet_warden.observability import ObservabilityClient
+from highfleet_warden.observability import ProxmoxInspector, query_logs, query_metrics
 from highfleet_warden.sandbox import run_monty_script
 from highfleet_warden.telemetry import MetricsRegistry
 
 
 def build_investigation_agent(
     settings: Settings,
-    obs: ObservabilityClient,
+    inspector: ProxmoxInspector,
     metrics: MetricsRegistry,
 ) -> Agent[InvestigationDeps, InvestigationReport]:
     provider = OpenAIProvider(
@@ -58,23 +58,23 @@ def build_investigation_agent(
         metrics.inc("agent_tool_calls_total")
 
         async def _ext_logs(query: str, limit: int = 20) -> str:
-            res = await obs.query_logs(query, limit=limit)
+            res = await query_logs(settings.vl_url, query, limit=limit)
             ctx.deps.collected_evidence.append(f"VictoriaLogs({query}):\n{res[:1200]}")
             return res
 
         async def _ext_metrics(promql: str) -> str:
-            res = await obs.query_metrics(promql)
+            res = await query_metrics(settings.vm_url, promql)
             ctx.deps.collected_evidence.append(f"VictoriaMetrics({promql}):\n{res[:800]}")
             return res
 
         async def _ext_inspect(node: str, vmid: str = "", unit: str = "") -> str:
-            res = await obs.inspect_node(node=node, vmid=vmid, unit=unit)
+            res = await inspector.inspect_node(node=node, vmid=vmid, unit=unit)
             ctx.deps.collected_evidence.append(f"SSH({node}):\n{res[:1200]}")
             return res
 
         return await run_monty_script(
             code,
-            inputs={"alert": ctx.deps.alert_info},
+            inputs={"alert": ctx.deps.alert.model_dump()},
             external_lookup={
                 "query_victorialogs": _ext_logs,
                 "query_victoriametrics": _ext_metrics,

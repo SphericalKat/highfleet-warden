@@ -6,12 +6,20 @@ import asyncio
 import html
 import secrets
 from collections.abc import Awaitable, Callable, Coroutine
-from typing import Any
 
 import httpx
+from pydantic import ValidationError
 
 from highfleet_warden.config import Settings
-from highfleet_warden.models import OperatorDeps, PendingApproval
+from highfleet_warden.models import (
+    ApprovalOutcome,
+    ApprovalPromptResult,
+    OperatorDeps,
+    PendingApproval,
+    TelegramCallbackQuery,
+    TelegramMessage,
+    TelegramUpdate,
+)
 from highfleet_warden.telemetry import MetricsRegistry, log_json
 
 
@@ -24,11 +32,6 @@ class TelegramClient:
         self._pending_approvals: dict[str, PendingApproval] = {}
         self._chat_history: dict[str, list[dict[str, str]]] = {}
         self._background_tasks: set[asyncio.Task[None]] = set()
-
-    def _spawn(self, coro: Coroutine[Any, Any, None]) -> None:
-        task = asyncio.create_task(coro)
-        self._background_tasks.add(task)
-        task.add_done_callback(self._background_tasks.discard)
 
     @property
     def _base_url(self) -> str:
@@ -54,7 +57,7 @@ class TelegramClient:
                 resp.raise_for_status()
                 self._metrics.inc("telegram_sent_total")
                 return True, None
-        except Exception as exc:
+        except httpx.HTTPError as exc:
             self._metrics.inc("telegram_errors_total")
             return False, str(exc)
 
@@ -67,14 +70,14 @@ class TelegramClient:
                     f"{self._base_url}/sendChatAction",
                     json={"chat_id": chat_id, "action": "typing"},
                 )
-        except Exception:
-            pass
+        except httpx.HTTPError as exc:
+            log_json("telegram_typing_error", chat_id=chat_id, error=str(exc))
 
     async def send_approval_prompt(
         self, chat_id: str, prompt_html: str, approval_id: str
-    ) -> tuple[bool, int | None, str | None]:
+    ) -> ApprovalPromptResult:
         if not self._settings.telegram_bot_token or not chat_id:
-            return False, None, "telegram not configured"
+            return ApprovalPromptResult(False, None, "telegram not configured")
         try:
             async with httpx.AsyncClient(timeout=10.0) as client:
                 resp = await client.post(
@@ -97,10 +100,10 @@ class TelegramClient:
                 resp.raise_for_status()
                 msg_id = resp.json().get("result", {}).get("message_id")
                 self._metrics.inc("telegram_sent_total")
-                return True, int(msg_id) if msg_id is not None else None, None
-        except Exception as exc:
+                return ApprovalPromptResult(True, int(msg_id) if msg_id is not None else None, None)
+        except (httpx.HTTPError, ValueError) as exc:
             self._metrics.inc("telegram_errors_total")
-            return False, None, str(exc)
+            return ApprovalPromptResult(False, None, str(exc))
 
     async def edit_message(self, chat_id: str, message_id: int | None, text_html: str) -> None:
         if not self._settings.telegram_bot_token or not chat_id or message_id is None:
@@ -118,8 +121,8 @@ class TelegramClient:
                         "reply_markup": {"inline_keyboard": []},
                     },
                 )
-        except Exception:
-            pass
+        except httpx.HTTPError as exc:
+            log_json("telegram_edit_error", chat_id=chat_id, message_id=message_id, error=str(exc))
 
     async def report_tool(self, deps: OperatorDeps, summary: str) -> None:
         """Show live tool calls in a single editable Telegram status message."""
@@ -146,8 +149,8 @@ class TelegramClient:
                     if msg_id is not None:
                         deps.progress_msg_id = int(msg_id)
                     self._metrics.inc("telegram_sent_total")
-            except Exception:
-                pass
+            except (httpx.HTTPError, ValueError) as exc:
+                log_json("telegram_progress_error", chat_id=deps.chat_id, error=str(exc))
         else:
             await self.edit_message(deps.chat_id, deps.progress_msg_id, text_html)
         await self.send_typing(deps.chat_id)
@@ -174,8 +177,8 @@ class TelegramClient:
                     f"{self._base_url}/answerCallbackQuery",
                     json={"callback_query_id": callback_query_id, "text": text[:180]},
                 )
-        except Exception:
-            pass
+        except httpx.HTTPError as exc:
+            log_json("telegram_callback_answer_error", error=str(exc))
 
     async def request_approval(
         self,
@@ -183,7 +186,7 @@ class TelegramClient:
         title: str,
         target: str,
         body: str,
-    ) -> tuple[bool, int | None, str, str]:
+    ) -> ApprovalOutcome:
         """Send an Approve/Deny prompt and await the requester's button click."""
         approval_id = secrets.token_hex(6)
         prompt_html = (
@@ -192,15 +195,20 @@ class TelegramClient:
         )
         loop = asyncio.get_running_loop()
         future: asyncio.Future[bool] = loop.create_future()
-        ok, msg_id, err = await self.send_approval_prompt(deps.chat_id, prompt_html, approval_id)
-        if not ok:
-            return False, None, prompt_html, f"error: failed to send Telegram approval prompt ({err})"
+        prompt_res = await self.send_approval_prompt(deps.chat_id, prompt_html, approval_id)
+        if not prompt_res.ok:
+            return ApprovalOutcome(
+                approved=False,
+                message_id=None,
+                prompt_html=prompt_html,
+                reason=f"error: failed to send Telegram approval prompt ({prompt_res.error})",
+            )
 
         self._pending_approvals[approval_id] = PendingApproval(
             future=future,
             user_id=deps.user_id,
             chat_id=deps.chat_id,
-            message_id=msg_id,
+            message_id=prompt_res.message_id,
             prompt_html=prompt_html,
             target=target,
             command=body[:500],
@@ -220,15 +228,15 @@ class TelegramClient:
             self._metrics.inc("telegram_approvals_denied_total")
             await self.edit_message(
                 deps.chat_id,
-                msg_id,
+                prompt_res.message_id,
                 f"{prompt_html}\n\n<b>Status:</b> Timed out (not executed)",
             )
             log_json("telegram_approval_timeout", approval_id=approval_id, target=target)
-            return (
-                False,
-                msg_id,
-                prompt_html,
-                f"denied: approval timed out after {int(self._settings.approval_timeout_seconds)}s",
+            return ApprovalOutcome(
+                approved=False,
+                message_id=prompt_res.message_id,
+                prompt_html=prompt_html,
+                reason=f"denied: approval timed out after {int(self._settings.approval_timeout_seconds)}s",
             )
         finally:
             self._pending_approvals.pop(approval_id, None)
@@ -236,16 +244,16 @@ class TelegramClient:
         if not approved:
             self._metrics.inc("telegram_approvals_denied_total")
             log_json("telegram_approval_denied", approval_id=approval_id, target=target)
-            return False, msg_id, prompt_html, "denied by user"
+            return ApprovalOutcome(False, prompt_res.message_id, prompt_html, "denied by user")
 
         self._metrics.inc("telegram_approvals_granted_total")
         await self.send_typing(deps.chat_id)
-        return True, msg_id, prompt_html, ""
+        return ApprovalOutcome(True, prompt_res.message_id, prompt_html, "")
 
-    async def handle_callback_query(self, cb: dict[str, Any]) -> None:
-        cb_id = str(cb.get("id") or "")
-        user_id = str((cb.get("from") or {}).get("id") or "")
-        data = str(cb.get("data") or "")
+    async def handle_callback_query(self, cb: TelegramCallbackQuery) -> None:
+        cb_id = cb.id
+        user_id = str(cb.from_user.id) if cb.from_user.id else ""
+        data = cb.data
 
         if user_id not in self._settings.telegram_allowed_user_ids:
             await self.answer_callback(cb_id, "Unauthorized.")
@@ -264,13 +272,12 @@ class TelegramClient:
         pending = self._pending_approvals.get(approval_id)
         if pending is None or pending.future.done():
             await self.answer_callback(cb_id, "Expired or already handled.")
-            msg = cb.get("message") or {}
-            chat_id = str((msg.get("chat") or {}).get("id") or "")
-            msg_id = msg.get("message_id")
-            if chat_id and msg_id is not None:
-                text = str(msg.get("text") or "Approval prompt")
+            if cb.message and cb.message.chat.id and cb.message.message_id:
+                text = cb.message.text or "Approval prompt"
                 await self.edit_message(
-                    chat_id, int(msg_id), f"{html.escape(text)}\n\n<b>Status:</b> Expired"
+                    str(cb.message.chat.id),
+                    cb.message.message_id,
+                    f"{html.escape(text)}\n\n<b>Status:</b> Expired",
                 )
             return
 
@@ -290,14 +297,14 @@ class TelegramClient:
 
     async def handle_message(
         self,
-        msg: dict[str, Any],
+        msg: TelegramMessage,
         run_operator: Callable[[str, OperatorDeps], Awaitable[tuple[str, str]]],
     ) -> None:
-        text = str(msg.get("text") or "").strip()
+        text = msg.text.strip()
         if not text:
             return
-        chat_id = str((msg.get("chat") or {}).get("id") or "")
-        user_id = str((msg.get("from") or {}).get("id") or "")
+        chat_id = str(msg.chat.id) if msg.chat.id else ""
+        user_id = str(msg.from_user.id) if msg.from_user.id else ""
         if not chat_id or not user_id:
             return
 
@@ -343,7 +350,7 @@ class TelegramClient:
             del history[:-10]
             await self.send_message(reply_html, chat_id=chat_id)
             log_json("telegram_command_handled", user_id=user_id, text=text[:200], headline=headline)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - isolate operator agent failures per Telegram message
             await self.finalize_progress(deps)
             log_json("telegram_command_error", user_id=user_id, error=str(exc))
             await self.send_message(
@@ -370,16 +377,24 @@ class TelegramClient:
                         },
                     )
                     resp.raise_for_status()
-                    for upd in resp.json().get("result", []):
-                        offset = max(offset, int(upd.get("update_id", 0)) + 1)
-                        msg = upd.get("message")
-                        if isinstance(msg, dict):
-                            self._spawn(self.handle_message(msg, run_operator))
-                        cb = upd.get("callback_query")
-                        if isinstance(cb, dict):
-                            self._spawn(self.handle_callback_query(cb))
+                    for raw in resp.json().get("result", []):
+                        try:
+                            update = TelegramUpdate.model_validate(raw)
+                        except ValidationError as exc:
+                            log_json("telegram_update_parse_error", error=str(exc))
+                            continue
+                        offset = max(offset, update.update_id + 1)
+                        if update.message is not None:
+                            self._spawn(self.handle_message(update.message, run_operator))
+                        if update.callback_query is not None:
+                            self._spawn(self.handle_callback_query(update.callback_query))
                 except asyncio.CancelledError:
                     raise
-                except Exception as exc:
+                except (httpx.HTTPError, ValueError) as exc:
                     log_json("telegram_poll_error", error=str(exc))
                     await asyncio.sleep(5.0)
+
+    def _spawn(self, coro: Coroutine[object, object, None]) -> None:
+        task = asyncio.create_task(coro)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
