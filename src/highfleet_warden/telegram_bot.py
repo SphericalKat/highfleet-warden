@@ -14,7 +14,6 @@ from typing import Any, Protocol
 
 from pydantic_ai.messages import ModelMessage
 from telegram import (
-    CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     LinkPreviewOptions,
@@ -26,14 +25,12 @@ from telegram.ext import (
     Application,
     ApplicationBuilder,
     CallbackQueryHandler,
-    CommandHandler,
     ContextTypes,
     MessageHandler,
     filters,
 )
 
 from highfleet_warden.config import Settings
-from highfleet_warden.infra.messaging import SendResult
 from highfleet_warden.operator.models import (
     ApprovalDecision,
     ApproveCallback,
@@ -42,13 +39,7 @@ from highfleet_warden.operator.models import (
     ToolCallback,
 )
 from highfleet_warden.telemetry import MetricsRegistry, log_json
-from highfleet_warden.triage.models import (
-    AlertTriageRecord,
-    DecisionResult,
-    FiringAlert,
-    InvestigationReport,
-    RemediationResult,
-)
+from highfleet_warden.triage.models import AlertSummary
 
 _NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 _MAX_MESSAGE_CHARS = 3900
@@ -65,6 +56,20 @@ class _PendingApproval:
     chat_id: int
     message_id: int
     prompt_html: str
+
+
+class ChatOutbox(Protocol):
+    """Outbound chat operations TelegramRuntime needs."""
+
+    async def send(
+        self, chat_id: int | str, text_html: str, buttons: Sequence[tuple[str, str]] = ()
+    ) -> int:
+        """Send one HTML message; return its message id or raise on failure."""
+        ...
+
+    async def edit(self, chat_id: int | str, message_id: int, text_html: str) -> None: ...
+
+    async def typing(self, chat_id: int | str) -> None: ...
 
 
 class OperatorRunner(Protocol):
@@ -89,6 +94,7 @@ class TelegramRuntime:
         settings: Settings,
         metrics: MetricsRegistry,
         run_operator: OperatorRunner | None = None,
+        outbox: ChatOutbox | None = None,
     ) -> None:
         self._settings = settings
         self._metrics = metrics
@@ -98,20 +104,20 @@ class TelegramRuntime:
         self._chat_last_active: dict[int, float] = {}
         self._chat_locks: dict[int, asyncio.Lock] = {}
         self._app: Application[Any, Any, Any, Any, Any, Any] | None = None
+        self._outbox: ChatOutbox | None = outbox
 
-        if settings.telegram_bot_token:
+        if self._outbox is None and settings.telegram_bot_token:
             app = (
                 ApplicationBuilder()
                 .token(settings.telegram_bot_token)
                 .concurrent_updates(True)
                 .build()
             )
-            app.add_handler(CommandHandler("whoami", self._on_command))
-            app.add_handler(CommandHandler("clear", self._on_command))
-            app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, self._on_message))
+            app.add_handler(MessageHandler(filters.TEXT, self._on_text))
             app.add_handler(CallbackQueryHandler(self._on_callback_query))
             app.add_error_handler(self._on_error)
             self._app = app
+            self._outbox = _BotOutbox(app)
 
     @contextlib.asynccontextmanager
     async def running(self, _app: object = None) -> AsyncGenerator[None, None]:
@@ -130,33 +136,78 @@ class TelegramRuntime:
                     pending.future.set_result(False)
             await self._stop()
 
-    async def send_message(
-        self,
-        message_html: str,
-        chat_id: str | int | None = None,
-        *,
-        reply_markup: InlineKeyboardMarkup | None = None,
-    ) -> SendResult:
-        target = chat_id if chat_id is not None else self._settings.telegram_chat_id.strip()
-        if self._app is None or not self._app.running or not target:
-            return SendResult(ok=False, error="telegram not running")
+    async def send_alert(self, summary: AlertSummary) -> str | None:
+        """Deliver one alert summary; return None on success or an error description."""
+        target = self._settings.telegram_chat_id.strip()
+        if self._outbox is None or not target:
+            return "telegram not running"
         try:
-            sent = await self._app.bot.send_message(
-                chat_id=target,
-                text=_truncate_html(message_html),
-                parse_mode=ParseMode.HTML,
-                link_preview_options=_NO_PREVIEW,
-                reply_markup=reply_markup,
-            )
+            await self._outbox.send(target, format_alert_message(summary))
         except (TelegramError, RuntimeError) as exc:
             self._metrics.inc("telegram_errors_total")
-            return SendResult(ok=False, error=str(exc))
+            log_json("telegram_send_error", error=str(exc))
+            return str(exc)
         self._metrics.inc("telegram_sent_total")
-        return SendResult(ok=True, message_id=sent.message_id)
+        return None
 
-    async def send_alert(self, record: AlertTriageRecord) -> SendResult:
-        """Render a triage record and deliver it to the configured operator chat."""
-        return await self.send_message(format_alert_message(record))
+    async def handle_message(self, chat_id: int, user_id: str, text: str) -> None:
+        """Handle one incoming chat message: commands and operator turns."""
+        parts = text.split()
+        if not parts:
+            return
+        command = parts[0].split("@")[0].lower()
+        if command == "/whoami":
+            authorized = "yes" if user_id in self._settings.telegram_allowed_user_ids else "no"
+            await self._try_send(
+                chat_id,
+                f"<b>Your Telegram user ID:</b> <code>{html.escape(user_id)}</code>\n"
+                f"<b>Authorized:</b> {authorized}",
+            )
+            return
+        if user_id not in self._settings.telegram_allowed_user_ids:
+            log_json("telegram_unauthorized", user_id=user_id, chat_id=chat_id)
+            return
+        if command == "/clear":
+            async with self._chat_lock(chat_id):
+                self._chat_history.pop(chat_id, None)
+            await self._try_send(chat_id, "Cleared conversation history.")
+            return
+        if command.startswith("/"):
+            return
+        run_operator = self._run_operator
+        if run_operator is None:
+            return
+        self._prune_idle_chats()
+        self._chat_last_active[chat_id] = time.monotonic()
+        self._metrics.inc("telegram_commands_total")
+        await self._typing(chat_id)
+        async with self._chat_lock(chat_id):
+            await self._run_turn(run_operator, text.strip(), chat_id, user_id)
+
+    async def handle_callback(self, user_id: str, data: str) -> str:
+        """Resolve one inline-button callback; return the toast text to answer with."""
+        if user_id not in self._settings.telegram_allowed_user_ids:
+            log_json("telegram_callback_unauthorized", user_id=user_id, data=data[:64])
+            return "Unauthorized."
+        if ":" not in data:
+            return "Unknown action."
+        action, approval_id = data.split(":", 1)
+        if action not in ("approve", "deny"):
+            return "Unknown action."
+        pending = self._pending_approvals.get(approval_id)
+        if pending is None or pending.future.done():
+            return "Expired or already handled."
+        if pending.user_id != user_id:
+            return "Only the requester can approve this."
+        approved = action == "approve"
+        pending.future.set_result(approved)
+        status_text = "✅ Approved" if approved else "❌ Denied by user"
+        await self._try_edit(
+            pending.chat_id,
+            pending.message_id,
+            f"{pending.prompt_html}\n\n<b>Status:</b> {status_text}",
+        )
+        return "Approved, running..." if approved else "Denied."
 
     async def _start(self) -> bool:
         """Initialize and start polling, degrading gracefully when Telegram is unavailable."""
@@ -191,73 +242,6 @@ class TelegramRuntime:
         with contextlib.suppress(TelegramError, RuntimeError):
             await self._app.shutdown()
 
-    async def _on_error(  # design: ignore[DESIGN004] - PTB error-handler signature, cannot inline
-        self, _update: object, context: ContextTypes.DEFAULT_TYPE
-    ) -> None:
-        self._log_error(context.error)
-
-    def _log_error(self, error: object) -> None:
-        log_json("telegram_error", error=str(error))
-
-    async def _on_command(self, update: Update, _context: ContextTypes.DEFAULT_TYPE) -> None:
-        if (
-            update.effective_message is None
-            or update.effective_chat is None
-            or update.effective_user is None
-        ):
-            return
-        parts = (update.effective_message.text or "").split()
-        if not parts:
-            return
-        cmd = parts[0].split("@")[0].lower()
-        user_id = str(update.effective_user.id)
-        chat_id = update.effective_chat.id
-
-        if cmd == "/whoami":
-            authorized = "yes" if user_id in self._settings.telegram_allowed_user_ids else "no"
-            await self.send_message(
-                f"<b>Your Telegram user ID:</b> <code>{html.escape(user_id)}</code>\n"
-                f"<b>Authorized:</b> {authorized}",
-                chat_id=chat_id,
-            )
-            return
-
-        if user_id not in self._settings.telegram_allowed_user_ids:
-            log_json("telegram_unauthorized", user_id=user_id, chat_id=chat_id)
-            return
-
-        if cmd == "/clear":
-            async with self._chat_lock(chat_id):
-                self._chat_history.pop(chat_id, None)
-            await self.send_message("Cleared conversation history.", chat_id=chat_id)
-
-    async def _on_message(self, update: Update, _context: ContextTypes.DEFAULT_TYPE) -> None:
-        run_operator = self._run_operator
-        if (
-            self._app is None
-            or run_operator is None
-            or update.effective_message is None
-            or update.effective_chat is None
-            or update.effective_user is None
-        ):
-            return
-        text = (update.effective_message.text or "").strip()
-        if not text:
-            return
-
-        chat_id = update.effective_chat.id
-        user_id = str(update.effective_user.id)
-        if user_id not in self._settings.telegram_allowed_user_ids:
-            log_json("telegram_unauthorized", user_id=user_id, chat_id=chat_id)
-            return
-
-        self._prune_idle_chats()
-        self._chat_last_active[chat_id] = time.monotonic()
-        self._metrics.inc("telegram_commands_total")
-        await self._send_typing(chat_id)
-        async with self._chat_lock(chat_id):
-            await self._run_turn(run_operator, text, chat_id, user_id)
-
     async def _run_turn(
         self,
         run_operator: OperatorRunner,
@@ -274,12 +258,10 @@ class TelegramRuntime:
             tool_steps.append(summary[:140])
             text_html = "<b>Working...</b>\n" + _format_tool_bullets(tool_steps)
             if progress_msg_id is None:
-                res = await self.send_message(text_html, chat_id=chat_id)
-                if res.ok and res.message_id is not None:
-                    progress_msg_id = res.message_id
+                progress_msg_id = await self._try_send(chat_id, text_html)
             else:
-                await self._edit_message(chat_id, progress_msg_id, text_html)
-            await self._send_typing(chat_id)
+                await self._try_edit(chat_id, progress_msg_id, text_html)
+            await self._typing(chat_id)
 
         async def _approve(title: str, target: str, preview: str) -> ApprovalDecision:
             return await self._request_approval(chat_id, user_id, title, target, preview)
@@ -294,15 +276,13 @@ class TelegramRuntime:
         except Exception as exc:  # noqa: BLE001 - isolate operator agent failures per Telegram message
             await self._finalize_progress(chat_id, progress_msg_id, tool_steps)
             log_json("telegram_command_error", user_id=user_id, error=str(exc))
-            await self.send_message(
-                f"<b>Error</b>\n{html.escape(str(exc)[:300])}", chat_id=chat_id
-            )
+            await self._try_send(chat_id, f"<b>Error</b>\n{html.escape(str(exc)[:300])}")
             return
 
         await self._finalize_progress(chat_id, progress_msg_id, tool_steps)
         history.extend(result.new_messages)
         del history[:-_CHAT_HISTORY_LIMIT]
-        await self.send_message(format_operator_reply(result.reply), chat_id=chat_id)
+        await self._try_send(chat_id, format_operator_reply(result.reply))
         log_json(
             "telegram_command_handled",
             user_id=user_id,
@@ -310,45 +290,35 @@ class TelegramRuntime:
             headline=result.reply.headline,
         )
 
-    async def _on_callback_query(self, update: Update, _context: ContextTypes.DEFAULT_TYPE) -> None:
+    async def _on_error(  # design: ignore[DESIGN004] - PTB error-handler signature, cannot inline
+        self, _update: object, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        self._log_error(context.error)
+
+    def _log_error(self, error: object) -> None:
+        log_json("telegram_error", error=str(error))
+
+    async def _on_text(  # design: ignore[DESIGN004] - PTB handler callback, thin by contract
+        self, update: Update, _context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        message = update.effective_message
+        chat = update.effective_chat
+        user = update.effective_user
+        if message is None or chat is None or user is None:
+            return
+        await self.handle_message(chat.id, str(user.id), message.text or "")
+
+    async def _on_callback_query(  # design: ignore[DESIGN004] - PTB handler callback, thin by contract
+        self, update: Update, _context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
         query = update.callback_query
         if query is None or query.from_user is None:
             return
-        user_id = str(query.from_user.id)
-        data = query.data or ""
-
-        if user_id not in self._settings.telegram_allowed_user_ids:
-            await self._answer_callback(query, "Unauthorized.")
-            log_json("telegram_callback_unauthorized", user_id=user_id, data=data[:64])
-            return
-
-        if ":" not in data:
-            await self._answer_callback(query, "Unknown action.")
-            return
-
-        action, approval_id = data.split(":", 1)
-        if action not in ("approve", "deny"):
-            await self._answer_callback(query, "Unknown action.")
-            return
-
-        pending = self._pending_approvals.get(approval_id)
-        if pending is None or pending.future.done():
-            await self._answer_callback(query, "Expired or already handled.")
-            return
-
-        if pending.user_id != user_id:
-            await self._answer_callback(query, "Only the requester can approve this.")
-            return
-
-        approved = action == "approve"
-        pending.future.set_result(approved)
-        await self._answer_callback(query, "Approved, running..." if approved else "Denied.")
-        status_text = "✅ Approved" if approved else "❌ Denied by user"
-        await self._edit_message(
-            pending.chat_id,
-            pending.message_id,
-            f"{pending.prompt_html}\n\n<b>Status:</b> {status_text}",
-        )
+        text = await self.handle_callback(str(query.from_user.id), query.data or "")
+        try:
+            await query.answer(text)
+        except TelegramError as exc:
+            log_json("telegram_callback_answer_error", error=str(exc))
 
     async def _request_approval(
         self,
@@ -358,26 +328,22 @@ class TelegramRuntime:
         target: str,
         preview: str,
     ) -> ApprovalDecision:
-        if self._app is None:
+        if self._outbox is None:
             return ApprovalDecision(approved=False, reason="error: telegram not configured")
         approval_id = secrets.token_hex(6)
         prompt_html = (
             f"<b>{html.escape(title)}</b> ({html.escape(target)})\n\n"
             f"<pre>{_truncate_html(html.escape(preview), _MAX_PREVIEW_CHARS)}</pre>"
         )
-        keyboard = InlineKeyboardMarkup(
-            [
-                [
-                    InlineKeyboardButton("✅ Approve", callback_data=f"approve:{approval_id}"),
-                    InlineKeyboardButton("❌ Deny", callback_data=f"deny:{approval_id}"),
-                ]
-            ]
+        buttons = (
+            ("✅ Approve", f"approve:{approval_id}"),
+            ("❌ Deny", f"deny:{approval_id}"),
         )
-        sent = await self.send_message(prompt_html, chat_id=chat_id, reply_markup=keyboard)
-        if not sent.ok or sent.message_id is None:
+        message_id = await self._try_send(chat_id, prompt_html, buttons)
+        if message_id is None:
             return ApprovalDecision(
                 approved=False,
-                reason=f"error: failed to send Telegram approval prompt ({sent.error})",
+                reason="error: failed to send Telegram approval prompt",
             )
 
         loop = asyncio.get_running_loop()
@@ -386,7 +352,7 @@ class TelegramRuntime:
             future=future,
             user_id=user_id,
             chat_id=chat_id,
-            message_id=sent.message_id,
+            message_id=message_id,
             prompt_html=prompt_html,
         )
         log_json(
@@ -402,9 +368,9 @@ class TelegramRuntime:
             )
         except TimeoutError:
             self._metrics.inc("telegram_approvals_denied_total")
-            await self._edit_message(
+            await self._try_edit(
                 chat_id,
-                sent.message_id,
+                message_id,
                 f"{prompt_html}\n\n<b>Status:</b> Timed out (not executed)",
             )
             log_json("telegram_approval_timeout", approval_id=approval_id, target=target)
@@ -424,7 +390,7 @@ class TelegramRuntime:
             return ApprovalDecision(approved=False, reason="denied by user")
 
         self._metrics.inc("telegram_approvals_granted_total")
-        await self._send_typing(chat_id)
+        await self._typing(chat_id)
         return ApprovalDecision(approved=True)
 
     async def _finalize_progress(
@@ -434,39 +400,41 @@ class TelegramRuntime:
             return
         count = len(tool_steps)
         label = "1 tool call" if count == 1 else f"{count} tool calls"
-        await self._edit_message(
+        await self._try_edit(
             chat_id,
             message_id,
             f"<b>Tools run ({label})</b>\n" + _format_tool_bullets(tool_steps),
         )
 
-    async def _edit_message(self, chat_id: int, message_id: int, text_html: str) -> None:
-        if self._app is None or not self._app.running:
-            return
+    async def _try_send(
+        self, chat_id: int, text_html: str, buttons: Sequence[tuple[str, str]] = ()
+    ) -> int | None:
+        if self._outbox is None:
+            return None
         try:
-            await self._app.bot.edit_message_text(
-                chat_id=chat_id,
-                message_id=message_id,
-                text=_truncate_html(text_html),
-                parse_mode=ParseMode.HTML,
-                link_preview_options=_NO_PREVIEW,
-            )
+            return await self._outbox.send(chat_id, text_html, buttons)
         except (TelegramError, RuntimeError) as exc:
-            log_json("telegram_edit_error", chat_id=chat_id, message_id=message_id, error=str(exc))
+            self._metrics.inc("telegram_errors_total")
+            log_json("telegram_send_error", chat_id=chat_id, error=str(exc))
+            return None
 
-    async def _send_typing(self, chat_id: int) -> None:
-        if self._app is None or not self._app.running:
+    async def _try_edit(self, chat_id: int, message_id: int, text_html: str) -> None:
+        if self._outbox is None:
             return
         try:
-            await self._app.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+            await self._outbox.edit(chat_id, message_id, text_html)
+        except (TelegramError, RuntimeError) as exc:
+            log_json(
+                "telegram_edit_error", chat_id=chat_id, message_id=message_id, error=str(exc)
+            )
+
+    async def _typing(self, chat_id: int) -> None:
+        if self._outbox is None:
+            return
+        try:
+            await self._outbox.typing(chat_id)
         except (TelegramError, RuntimeError) as exc:
             log_json("telegram_typing_error", chat_id=chat_id, error=str(exc))
-
-    async def _answer_callback(self, query: CallbackQuery, text: str) -> None:
-        try:
-            await query.answer(text)
-        except TelegramError as exc:
-            log_json("telegram_callback_answer_error", error=str(exc))
 
     def _chat_lock(self, chat_id: int) -> asyncio.Lock:
         lock = self._chat_locks.get(chat_id)
@@ -489,6 +457,50 @@ class TelegramRuntime:
             self._chat_last_active.pop(chat_id, None)
 
 
+class _BotOutbox:
+    """Production ChatOutbox backed by a running python-telegram-bot Application."""
+
+    def __init__(self, app: Application[Any, Any, Any, Any, Any, Any]) -> None:
+        self._app = app
+
+    async def send(
+        self, chat_id: int | str, text_html: str, buttons: Sequence[tuple[str, str]] = ()
+    ) -> int:
+        if not self._app.running:
+            raise RuntimeError("telegram not running")
+        markup = (
+            InlineKeyboardMarkup(
+                [[InlineKeyboardButton(label, callback_data=data) for label, data in buttons]]
+            )
+            if buttons
+            else None
+        )
+        sent = await self._app.bot.send_message(
+            chat_id=chat_id,
+            text=_truncate_html(text_html),
+            parse_mode=ParseMode.HTML,
+            link_preview_options=_NO_PREVIEW,
+            reply_markup=markup,
+        )
+        return sent.message_id
+
+    async def edit(self, chat_id: int | str, message_id: int, text_html: str) -> None:
+        if not self._app.running:
+            raise RuntimeError("telegram not running")
+        await self._app.bot.edit_message_text(
+            chat_id=chat_id,
+            message_id=message_id,
+            text=_truncate_html(text_html),
+            parse_mode=ParseMode.HTML,
+            link_preview_options=_NO_PREVIEW,
+        )
+
+    async def typing(self, chat_id: int | str) -> None:
+        if not self._app.running:
+            raise RuntimeError("telegram not running")
+        await self._app.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+
+
 def format_operator_reply(reply: OperatorReply) -> str:
     blocks = [f"<b>{html.escape(reply.headline)}</b>"]
     bullets = [f"• {html.escape(b.strip())}" for b in reply.details[:5] if b.strip()]
@@ -497,70 +509,50 @@ def format_operator_reply(reply: OperatorReply) -> str:
     return _truncate_html("\n\n".join(blocks))
 
 
-def format_alert_message(record: AlertTriageRecord) -> str:
-    """Render one triage record as Telegram-safe HTML."""
-    alert = record.alert
+def format_alert_message(summary: AlertSummary) -> str:
+    """Render one alert summary as Telegram-safe HTML."""
     esc = html.escape
-    badge = {"critical": "🔴", "warning": "🟡", "info": "🟢"}.get(alert.severity.lower(), "⚪")
-    target = alert.vmid or alert.unit or alert.node or alert.instance
-    header = f"{badge} <b>{esc(alert.alertname)}</b>"
-    if alert.node:
-        suffix = f" / {esc(target)}" if target and target != alert.node else ""
-        header += f"  ({esc(alert.node)}{suffix})"
-
-    blocks: list[str] = [header]
-    blocks.extend(_format_investigation_blocks(alert, record.investigation, record.agent_error))
-    blocks.append(_format_status_block(record.decision, record.decision_error, record.action))
-
-    if record.action.status != "executed" and record.investigation and record.investigation.manual_command:
-        blocks.append(f"<b>Command</b>\n<pre>{esc(record.investigation.manual_command)}</pre>")
-
-    return "\n\n".join(blocks)
-
-
-def _format_investigation_blocks(
-    alert: FiringAlert,
-    report: InvestigationReport | None,
-    agent_error: str | None,
-) -> list[str]:
-    esc = html.escape
-    if report:
-        blocks = [esc(report.headline)]
-        bullets = [f"• {esc(b.strip())}" for b in report.key_findings[:4] if b.strip()]
-        if bullets:
-            blocks.append("<b>Findings</b>\n" + "\n".join(bullets))
-        if report.next_step:
-            blocks.append(f"<b>Next step</b>\n{esc(report.next_step)}")
-        return blocks
-    if agent_error:
-        return [f"<b>Investigation failed</b>\n{esc(agent_error[:240])}"]
-    if alert.summary:
-        return [esc(alert.summary)]
-    return []
-
-
-def _format_status_block(
-    decision: DecisionResult | None,
-    decision_error: str | None,
-    action_result: RemediationResult,
-) -> str:
-    esc = html.escape
-    decision_note = ""
-    if decision:
-        pct = round(decision.action_probability * 100)
-        decision_note = f" (<code>{esc(decision.action)}</code>, {pct}%)"
-    elif decision_error:
-        decision_note = f" (decision error: {esc(decision_error[:120])})"
-
-    if action_result.status == "executed":
-        return (
-            f"<b>Auto-fixed</b>\nRan <code>{esc(action_result.action)}</code> "
-            f"on <code>{esc(action_result.node)}/{esc(action_result.target)}</code>"
+    badge = {"critical": "🔴", "warning": "🟡", "info": "🟢"}.get(
+        summary.severity.lower(), "⚪"
+    )
+    header = f"{badge} <b>{esc(summary.alertname)}</b>"
+    if summary.node:
+        suffix = (
+            f" / {esc(summary.target)}"
+            if summary.target and summary.target != summary.node
+            else ""
         )
-    if action_result.status == "manual_required":
-        return f"<b>Status</b>\nNo automated action taken{decision_note}"
-    reason = action_result.reason or action_result.error or action_result.status
-    return f"<b>Status</b>\n{esc(action_result.status)}: {esc(reason)}{decision_note}"
+        header += f"  ({esc(summary.node)}{suffix})"
+    return "\n\n".join([header, *_format_body_blocks(summary)])
+
+
+def _format_body_blocks(summary: AlertSummary) -> list[str]:
+    """Render findings, outcome, and manual command blocks for one alert summary."""
+    esc = html.escape
+    blocks: list[str] = []
+    if summary.headline:
+        blocks.append(esc(summary.headline))
+    bullets = [f"• {esc(finding)}" for finding in summary.findings]
+    if bullets:
+        blocks.append("<b>Findings</b>\n" + "\n".join(bullets))
+    if summary.next_step:
+        blocks.append(f"<b>Next step</b>\n{esc(summary.next_step)}")
+    if summary.investigation_error:
+        blocks.append(f"<b>Investigation failed</b>\n{esc(summary.investigation_error)}")
+    note = f" ({esc(summary.decision_note)})" if summary.decision_note else ""
+    if summary.outcome == "executed":
+        blocks.append(
+            f"<b>Auto-fixed</b>\nRan <code>{esc(summary.outcome_detail)}</code>{note}"
+        )
+    elif summary.outcome == "manual_required":
+        blocks.append(f"<b>Status</b>\nNo automated action taken{note}")
+    else:
+        blocks.append(
+            f"<b>Status</b>\n{esc(summary.outcome)}: {esc(summary.outcome_detail)}{note}"
+        )
+    if summary.manual_command:
+        blocks.append(f"<b>Command</b>\n<pre>{esc(summary.manual_command)}</pre>")
+    return blocks
 
 
 def _format_tool_bullets(tool_steps: list[str]) -> str:

@@ -39,7 +39,7 @@ triager = AlertTriager(
     metrics=metrics,
     ssh=ssh,
     inspector=inspector,
-    notify_alert=telegram.send_alert,
+    notify=telegram.send_alert,
     http_client=http_client,
 )
 

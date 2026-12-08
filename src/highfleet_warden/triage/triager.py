@@ -5,13 +5,12 @@ from __future__ import annotations
 import asyncio
 import re
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Mapping
 
 import httpx
 from pydantic_ai.usage import UsageLimits
 
 from highfleet_warden.config import Settings
-from highfleet_warden.infra.messaging import SendResult
 from highfleet_warden.infra.proxmox import ProxmoxInspector, normalize_unit_name
 from highfleet_warden.infra.ssh import SSHClient
 from highfleet_warden.schemas import WebhookAlert, WebhookPayload, WebhookResponse
@@ -24,10 +23,9 @@ from highfleet_warden.triage.models import (
     FiringAlert,
     InvestigationDeps,
     InvestigationReport,
+    Notify,
 )
 from highfleet_warden.triage.remediation import RemediationExecutor
-
-NotifyAlert = Callable[[AlertTriageRecord], Awaitable[SendResult]]
 
 
 class AlertTriager:
@@ -40,12 +38,12 @@ class AlertTriager:
         metrics: MetricsRegistry,
         ssh: SSHClient,
         inspector: ProxmoxInspector,
-        notify_alert: NotifyAlert,
+        notify: Notify,
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self._settings = settings
         self._metrics = metrics
-        self._notify_alert = notify_alert
+        self._notify = notify
         self._decisions = DecisionClient(settings, metrics, http_client=http_client)
         self._remediation = RemediationExecutor(settings, ssh, metrics)
         self._investigator = build_investigation_agent(
@@ -120,10 +118,8 @@ class AlertTriager:
                 notified=False,
                 notify_error=None,
             )
-            send_res = await self._notify_alert(record)
-            record = record.model_copy(
-                update={"notified": send_res.ok, "notify_error": send_res.error}
-            )
+            error = await self._notify(record.to_summary())
+            record = record.model_copy(update={"notified": error is None, "notify_error": error})
 
         log_json("alert_triaged", **record.model_dump())
         return record
