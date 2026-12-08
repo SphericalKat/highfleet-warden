@@ -142,10 +142,11 @@ def _runtime(
     outbox: FakeChatOutbox,
     operator: FakeOperator | None = None,
     settings: Settings | None = None,
+    metrics: MetricsRegistry | None = None,
 ) -> TelegramRuntime:
     return TelegramRuntime(
         settings=settings or _make_settings(),
-        metrics=MetricsRegistry(),
+        metrics=metrics or MetricsRegistry(),
         run_operator=operator,
         outbox=outbox,
     )
@@ -166,10 +167,22 @@ async def test_whoami_reports_user_and_authorization() -> None:
 
     await runtime.handle_message(1, "12345", "/whoami")
     await runtime.handle_message(1, "999", "/whoami")
+    await runtime.handle_message(1, "12345", "/whoami@warden_bot")
 
     assert "12345" in outbox.sent[0].text
     assert "<b>Authorized:</b> yes" in outbox.sent[0].text
     assert "<b>Authorized:</b> no" in outbox.sent[1].text
+    assert "12345" in outbox.sent[2].text
+
+
+async def test_non_command_slash_text_reaches_operator() -> None:
+    outbox = FakeChatOutbox()
+    operator = FakeOperator()
+    runtime = _runtime(outbox=outbox, operator=operator)
+
+    await runtime.handle_message(1, "12345", "/etc/hosts is broken")
+
+    assert operator.prompts == ["/etc/hosts is broken"]
 
 
 async def test_unauthorized_user_gets_no_operator_turn() -> None:
@@ -310,6 +323,20 @@ async def test_send_alert_renders_escaped_html() -> None:
 async def test_send_alert_returns_error_text_on_failure() -> None:
     outbox = FakeChatOutbox()
     outbox.error = RuntimeError("boom")
-    runtime = _runtime(outbox=outbox)
+    metrics = MetricsRegistry()
+    runtime = _runtime(outbox=outbox, metrics=metrics)
 
     assert await runtime.send_alert(_make_summary()) == "boom"
+    assert metrics.get("telegram_errors_total") == 1
+    assert metrics.get("telegram_sent_total") == 0
+
+
+async def test_chat_reply_counts_one_sent_message() -> None:
+    outbox = FakeChatOutbox()
+    metrics = MetricsRegistry()
+    runtime = _runtime(outbox=outbox, operator=FakeOperator(), metrics=metrics)
+
+    await runtime.handle_message(1, "12345", "status")
+
+    assert metrics.get("telegram_sent_total") == 1
+    assert metrics.get("telegram_errors_total") == 0
