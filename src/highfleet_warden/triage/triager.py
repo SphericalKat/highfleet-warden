@@ -41,16 +41,14 @@ class AlertTriager:
         ssh: SSHClient,
         inspector: ProxmoxInspector,
         notify_alert: NotifyAlert,
-        http_client: httpx.AsyncClient | None = None,
+        http_client: httpx.AsyncClient,
     ) -> None:
         self._settings = settings
         self._metrics = metrics
         self._notify_alert = notify_alert
-        self._decisions = DecisionClient(settings, metrics, http_client=http_client)
+        self._decisions = DecisionClient(settings, metrics, http_client)
         self._remediation = RemediationExecutor(settings, ssh, metrics)
-        self._investigator = build_investigation_agent(
-            settings, inspector, metrics, http_client=http_client
-        )
+        self._investigator = build_investigation_agent(settings, inspector, metrics, http_client)
         self._last_alert_ts: dict[AlertFingerprint, float] = {}
         self._tasks: set[asyncio.Task[AlertTriageRecord]] = set()
         self._semaphore = asyncio.Semaphore(8)

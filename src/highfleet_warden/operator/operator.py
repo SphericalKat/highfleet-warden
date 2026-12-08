@@ -35,10 +35,10 @@ class Operator:
         ssh: SSHClient,
         inspector: ProxmoxInspector,
         metrics: MetricsRegistry,
-        http_client: httpx.AsyncClient | None = None,
+        http_client: httpx.AsyncClient,
     ) -> None:
         self._settings = settings
-        toolbox = OperatorToolbox(settings, ssh, inspector, http_client=http_client)
+        toolbox = OperatorToolbox(settings, ssh, inspector, http_client)
         model = build_chat_model(settings)
         nodes_desc = ", ".join(sorted(settings.allowed_nodes)) or "configured Proxmox nodes"
 

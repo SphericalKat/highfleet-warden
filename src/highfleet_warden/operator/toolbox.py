@@ -58,7 +58,7 @@ class OperatorToolbox:
         settings: Settings,
         ssh: SSHClient,
         inspector: ProxmoxInspector,
-        http_client: httpx.AsyncClient | None = None,
+        http_client: httpx.AsyncClient,
     ) -> None:
         self._settings = settings
         self._ssh = ssh
@@ -70,9 +70,9 @@ class OperatorToolbox:
         raw: dict[str, Callable[..., Awaitable[str]]] = {
             "inspect_proxmox_node": self._inspector.inspect_node,
             "list_guests": self._inspector.list_guests,
-            "query_victorialogs": partial(query_logs, self._settings.vl_url, client=self._http_client),
+            "query_victorialogs": partial(query_logs, self._http_client, self._settings.vl_url),
             "query_victoriametrics": partial(
-                query_metrics, self._settings.vm_url, client=self._http_client
+                query_metrics, self._http_client, self._settings.vm_url
             ),
             "read_file": self.read_file,
             "list_dir": self.list_dir,
@@ -81,9 +81,9 @@ class OperatorToolbox:
             "write_file": partial(self.write_file, deps),
             "edit_file": partial(self.edit_file, deps),
             "search_web": partial(
-                search_web, self._settings.exa_mcp_url, client=self._http_client
+                search_web, self._http_client, self._settings.exa_mcp_url
             ),
-            "fetch_url": partial(fetch_url, client=self._http_client),
+            "fetch_url": partial(fetch_url, self._http_client),
             "restart_systemd_unit": self._action_tool(self._actions.restart_systemd_unit),
             "restart_lxc_service": self._action_tool(self._actions.restart_lxc_service),
             "restart_lxc_docker_container": self._action_tool(
@@ -356,43 +356,35 @@ def _atomic_write_command(path: str) -> str:
     )
 
 
-async def fetch_url(
-    url: str, max_chars: int = 8000, *, client: httpx.AsyncClient | None = None
-) -> str:
+async def fetch_url(client: httpx.AsyncClient, url: str, max_chars: int = 8000) -> str:
     target = str(url).strip()
     if not target.startswith(("http://", "https://")):
         return "error: url must start with http:// or https://"
     limit = max(500, min(int(max_chars), 12000))
     try:
-        if client is not None:
-            return _page_text(await client.get(target), limit)
-        async with httpx.AsyncClient(
-            timeout=12.0,
+        resp = await client.get(
+            target,
             follow_redirects=True,
             headers={"User-Agent": "Mozilla/5.0 (compatible; highfleet-warden/0.1)"},
-        ) as owned:
-            return _page_text(await owned.get(target), limit)
+            timeout=12.0,
+        )
+        return _page_text(resp, limit)
     except (httpx.HTTPError, ValueError) as exc:
         return f"(fetch_url failed: {exc})"
 
 
 async def search_web(
+    client: httpx.AsyncClient,
     exa_mcp_url: str,
     query: str,
     max_results: int = 5,
-    *,
-    client: httpx.AsyncClient | None = None,
 ) -> str:
     q = str(query).strip()
     if not q:
         return "error: empty search query"
     limit = max(1, min(int(max_results), 8))
     try:
-        if client is not None:
-            resp = await _post_exa_search(client, exa_mcp_url, q, limit)
-        else:
-            async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as owned:
-                resp = await _post_exa_search(owned, exa_mcp_url, q, limit)
+        resp = await _post_exa_search(client, exa_mcp_url, q, limit)
 
         body = resp.text
         ctype = resp.headers.get("content-type", "").lower()
@@ -440,6 +432,7 @@ async def _post_exa_search(
                 "arguments": {"query": query, "numResults": limit},
             },
         },
+        timeout=20.0,
     )
     resp.raise_for_status()
     return resp

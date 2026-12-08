@@ -17,7 +17,7 @@ class DecisionClient:
         self,
         settings: Settings,
         metrics: MetricsRegistry,
-        http_client: httpx.AsyncClient | None = None,
+        http_client: httpx.AsyncClient,
     ) -> None:
         self._settings = settings
         self._metrics = metrics
@@ -99,9 +99,8 @@ class DecisionClient:
             ],
         }
 
-        client = self._http_client or httpx.AsyncClient(timeout=15.0)
         try:
-            resp = await client.post(
+            resp = await self._http_client.post(
                 f"{self._settings.decision_api_url}/decisions",
                 headers={
                     "Authorization": f"Bearer {self._settings.ai_gateway_api_key}",
@@ -114,9 +113,6 @@ class DecisionClient:
         except (httpx.HTTPError, ValueError) as exc:
             self._metrics.inc("decision_errors_total")
             return None, str(exc)
-        finally:
-            if self._http_client is None:
-                await client.aclose()
 
         answers_by_name = {answer.name: answer for answer in response.answers if answer.name}
         safe_answer = answers_by_name.get("is_safe_to_automate")
