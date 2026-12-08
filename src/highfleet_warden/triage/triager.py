@@ -11,7 +11,7 @@ from pydantic_ai.usage import UsageLimits
 from highfleet_warden.config import Settings
 from highfleet_warden.infra.observability import ProxmoxInspector
 from highfleet_warden.infra.ssh import SSHClient
-from highfleet_warden.infra.telegram import TelegramBot
+from highfleet_warden.telegram_bot import TelegramRuntime
 from highfleet_warden.telemetry import MetricsRegistry, log_json
 from highfleet_warden.triage.decisions import DecisionClient
 from highfleet_warden.triage.investigator import build_investigation_agent
@@ -39,7 +39,7 @@ class AlertTriager:
         metrics: MetricsRegistry,
         ssh: SSHClient,
         inspector: ProxmoxInspector,
-        bot: TelegramBot,
+        bot: TelegramRuntime,
     ) -> None:
         self._settings = settings
         self._metrics = metrics

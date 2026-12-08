@@ -13,8 +13,8 @@ from highfleet_warden import __version__
 from highfleet_warden.config import ALLOWED_ACTIONS, Settings
 from highfleet_warden.infra.observability import ProxmoxInspector
 from highfleet_warden.infra.ssh import SSHClient
-from highfleet_warden.infra.telegram import TelegramBot
-from highfleet_warden.operator import TelegramOperator
+from highfleet_warden.operator import Operator
+from highfleet_warden.telegram_bot import TelegramRuntime
 from highfleet_warden.telemetry import MetricsRegistry, configure_telemetry
 from highfleet_warden.triage import AlertTriager, WebhookPayload, WebhookResponse
 
@@ -41,14 +41,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     metrics = MetricsRegistry()
     ssh = SSHClient(cfg)
     inspector = ProxmoxInspector(cfg, ssh)
-    bot = TelegramBot(cfg, metrics)
 
-    triager = AlertTriager(settings=cfg, metrics=metrics, ssh=ssh, inspector=inspector, bot=bot)
-    operator = TelegramOperator(settings=cfg, metrics=metrics, ssh=ssh, inspector=inspector, bot=bot)
+    operator = Operator(settings=cfg, ssh=ssh, inspector=inspector, metrics=metrics)
+    telegram = TelegramRuntime(settings=cfg, metrics=metrics, run_operator=operator.run)
+    triager = AlertTriager(
+        settings=cfg, metrics=metrics, ssh=ssh, inspector=inspector, bot=telegram
+    )
 
     @contextlib.asynccontextmanager
     async def _lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
-        async with operator.running():
+        async with telegram.running():
             yield
 
     fastapi_app = FastAPI(title="highfleet-warden", version=__version__, lifespan=_lifespan)
